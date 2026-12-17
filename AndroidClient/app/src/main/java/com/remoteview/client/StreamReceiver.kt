@@ -33,7 +33,8 @@ import java.util.concurrent.atomic.AtomicReference
 
 class StreamReceiver(
     context: Context,
-    private val performanceLogFile: File
+    private val performanceLogFile: File,
+    private val frameRate: Int
 ) {
     private val appContext = context.applicationContext
     @Volatile
@@ -169,6 +170,7 @@ class StreamReceiver(
                         ),
                         videoWidth,
                         videoHeight,
+                        frameRate,
                         frame
                     ).also { videoDecoder = it }
                     decoder.decode(frame, onVideoFrameRendered)
@@ -488,6 +490,7 @@ class StreamReceiver(
                 surface: Surface,
                 width: Int,
                 height: Int,
+                frameRate: Int,
                 firstAccessUnit: ByteArray
             ): H264SurfaceDecoder {
                 val (sequenceParameterSet, pictureParameterSet) =
@@ -502,7 +505,7 @@ class StreamReceiver(
                 ).apply {
                     setByteBuffer("csd-0", ByteBuffer.wrap(sequenceParameterSet))
                     setByteBuffer("csd-1", ByteBuffer.wrap(pictureParameterSet))
-                    setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
@@ -516,7 +519,7 @@ class StreamReceiver(
                     codec.release()
                     throw ex
                 }
-                return H264SurfaceDecoder(codec, FRAME_RATE)
+                return H264SurfaceDecoder(codec, frameRate)
             }
         }
     }
@@ -525,7 +528,6 @@ class StreamReceiver(
         const val LOG_TAG = "RemoteView.Stream"
         val H264_HANDSHAKE = byteArrayOf(0x48)
         const val H264_STREAM_HEADER = -1
-        const val FRAME_RATE = 60
         const val VIDEO_SURFACE_WAIT_TIMEOUT_MS = 5_000L
         const val VIDEO_SURFACE_POLL_INTERVAL_MS = 50L
         const val PERFORMANCE_LOG_INTERVAL_NANOS = 5_000_000_000L

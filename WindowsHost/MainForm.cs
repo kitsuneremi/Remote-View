@@ -225,7 +225,12 @@ public sealed class MainForm : Form
 
     private void ApplyConfig(int width, int height, int fps)
     {
-        _pendingConfig = (width, height, fps);
+        var streamFps = Math.Clamp(
+            fps,
+            ScreenStreamer.MinimumStreamFps,
+            ScreenStreamer.MaximumStreamFps);
+        _pendingConfig = (width, height, streamFps);
+        _screenStreamer.ConfigureTargetFps(streamFps);
         _ = Task.Run(async () =>
         {
             await _configGate.WaitAsync();
@@ -236,9 +241,10 @@ public sealed class MainForm : Form
                     return;
                 }
 
-                _virtualMonitor.Configure(width, height, fps);
+                _virtualMonitor.Configure(width, height, streamFps);
                 BeginInvoke(() =>
-                    AppendLog($"Đã áp dụng virtual display {width}x{height} @ {fps}Hz."));
+                    AppendLog(
+                        $"Đã áp dụng virtual display {width}x{height} @ {streamFps}Hz."));
             }
 
             catch (Exception ex)

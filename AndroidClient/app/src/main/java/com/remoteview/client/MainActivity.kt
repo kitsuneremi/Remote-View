@@ -150,6 +150,7 @@ class MainActivity : Activity() {
             ) {
                 videoSurface?.release()
                 videoSurface = Surface(surfaceTexture)
+                applyPreferredFrameRate(videoSurface)
             }
 
             override fun onSurfaceTextureSizeChanged(
@@ -266,7 +267,14 @@ class MainActivity : Activity() {
         val displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         val display = displayManager.getDisplay(Display.DEFAULT_DISPLAY)
             ?: throw IllegalStateException("Không đọc được màn hình")
-        val mode = display.mode
+        val currentMode = display.mode
+        val mode = display.supportedModes
+            .filter {
+                it.physicalWidth == currentMode.physicalWidth &&
+                    it.physicalHeight == currentMode.physicalHeight
+            }
+            .maxByOrNull { it.refreshRate }
+            ?: currentMode
         displayWidth = maxOf(mode.physicalWidth, mode.physicalHeight)
         displayHeight = minOf(mode.physicalWidth, mode.physicalHeight)
         refreshRate = mode.refreshRate.roundToInt()
@@ -277,7 +285,23 @@ class MainActivity : Activity() {
         }
 
         displayInfoView.text =
-            "Màn hình: ${displayWidth}x${displayHeight} @ ${refreshRate}Hz | ${densityDpi} dpi"
+            "Màn hình: ${displayWidth}x${displayHeight} (tối đa ${refreshRate}Hz) " +
+                "| stream ${streamFrameRate()} FPS | ${densityDpi} dpi"
+        applyPreferredFrameRate(videoSurface)
+    }
+
+    private fun streamFrameRate(): Int =
+        refreshRate.coerceIn(MIN_STREAM_FPS, MAX_STREAM_FPS)
+
+    private fun applyPreferredFrameRate(surface: Surface?) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            surface?.isValid == true
+        ) {
+            surface.setFrameRate(
+                streamFrameRate().toFloat(),
+                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+            )
+        }
     }
 
     private fun connect(host: HostInfo) {
@@ -293,7 +317,7 @@ class MainActivity : Activity() {
                         host,
                         displayWidth,
                         displayHeight,
-                        refreshRate,
+                        streamFrameRate(),
                         streamQualitySetting,
                         bandwidthLimitMbps
                     )
@@ -301,7 +325,7 @@ class MainActivity : Activity() {
                         getExternalFilesDir(null) ?: filesDir,
                         "logs/stream-performance.log"
                     )
-                    val receiver = StreamReceiver(this, logFile)
+                    val receiver = StreamReceiver(this, logFile, streamFrameRate())
                     streamReceiver = receiver
                     connectedHost = host
                     runOnUiThread {
@@ -806,6 +830,8 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        private const val MIN_STREAM_FPS = 30
+        private const val MAX_STREAM_FPS = 120
         private const val HOST_REFRESH_INTERVAL_MS = 2_000L
         private const val STATS_INTERVAL_MS = 1_000L
         private const val STREAM_SETTINGS_DEBOUNCE_MS = 150L

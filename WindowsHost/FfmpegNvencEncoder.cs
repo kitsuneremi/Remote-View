@@ -21,6 +21,7 @@ internal sealed class FfmpegNvencEncoder : IDisposable
         Size frameSize,
         int quality,
         int bandwidthLimitMbps,
+        int frameRate,
         int? desktopDuplicationOutputIndex = null)
     {
         _frameBuffer = desktopDuplicationOutputIndex is null
@@ -46,7 +47,7 @@ internal sealed class FfmpegNvencEncoder : IDisposable
             AddArgument(
                 startInfo,
                 $"ddagrab=output_idx={outputIndex}:" +
-                $"framerate={ScreenStreamer.TargetStreamFps}:" +
+                $"framerate={frameRate}:" +
                 "draw_mouse=1:output_fmt=bgra:dup_frames=1");
         }
         else
@@ -58,7 +59,7 @@ internal sealed class FfmpegNvencEncoder : IDisposable
             AddArgument(startInfo, "-video_size");
             AddArgument(startInfo, $"{frameSize.Width}x{frameSize.Height}");
             AddArgument(startInfo, "-framerate");
-            AddArgument(startInfo, ScreenStreamer.TargetStreamFps.ToString(
+            AddArgument(startInfo, frameRate.ToString(
                 System.Globalization.CultureInfo.InvariantCulture));
             AddArgument(startInfo, "-i");
             AddArgument(startInfo, "pipe:0");
@@ -69,7 +70,7 @@ internal sealed class FfmpegNvencEncoder : IDisposable
             AddArgument(startInfo, "-vf");
             AddArgument(
                 startInfo,
-                $"setpts=N/({ScreenStreamer.TargetStreamFps}*TB)");
+                $"setpts=N/({frameRate}*TB)");
         }
         AddArgument(startInfo, "-c:v");
         AddArgument(startInfo, "h264_nvenc");
@@ -84,7 +85,7 @@ internal sealed class FfmpegNvencEncoder : IDisposable
         AddArgument(startInfo, "-surfaces");
         AddArgument(startInfo, "1");
         AddArgument(startInfo, "-g");
-        AddArgument(startInfo, ScreenStreamer.TargetStreamFps.ToString(
+        AddArgument(startInfo, frameRate.ToString(
             System.Globalization.CultureInfo.InvariantCulture));
         AddArgument(startInfo, "-bf");
         AddArgument(startInfo, "0");
@@ -174,13 +175,15 @@ internal sealed class FfmpegNvencEncoder : IDisposable
         string executable,
         Size frameSize,
         int quality,
-        int bandwidthLimitMbps)
+        int bandwidthLimitMbps,
+        int frameRate)
     {
         return new FfmpegNvencEncoder(
             executable,
             frameSize,
             quality,
-            bandwidthLimitMbps);
+            bandwidthLimitMbps,
+            frameRate);
     }
 
     public static FfmpegNvencEncoder StartDesktopDuplication(
@@ -188,13 +191,15 @@ internal sealed class FfmpegNvencEncoder : IDisposable
         int outputIndex,
         Size frameSize,
         int quality,
-        int bandwidthLimitMbps)
+        int bandwidthLimitMbps,
+        int frameRate)
     {
         return new FfmpegNvencEncoder(
             executable,
             frameSize,
             quality,
             bandwidthLimitMbps,
+            frameRate,
             outputIndex);
     }
 
@@ -289,7 +294,7 @@ internal sealed class FfmpegNvencEncoder : IDisposable
         AddArgument(
             startInfo,
             $"ddagrab=output_idx={outputIndex}:" +
-            $"framerate={ScreenStreamer.TargetStreamFps}:" +
+            $"framerate={ScreenStreamer.DefaultStreamFps}:" +
             "draw_mouse=1:output_fmt=bgra");
         AddArgument(startInfo, "-frames:v");
         AddArgument(startInfo, "1");

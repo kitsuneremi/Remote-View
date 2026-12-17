@@ -13,7 +13,9 @@ namespace RemoteView.Host;
 public sealed class ScreenStreamer : IDisposable
 {
     private const int StreamPort = 5003;
-    internal const int TargetStreamFps = 60;
+    internal const int MinimumStreamFps = 30;
+    internal const int MaximumStreamFps = 120;
+    internal const int DefaultStreamFps = 60;
     private const int MinimumEncodedDimension = 320;
     private const int MaximumEncodedDimension = 1920;
     private const int MinimumJpegQuality = 20;
@@ -21,6 +23,7 @@ public sealed class ScreenStreamer : IDisposable
     private readonly Action<string> _onStatus;
     private CancellationTokenSource? _cancellation;
     private Task? _task;
+    private int _targetStreamFps = DefaultStreamFps;
     private int _quality = 65;
     private int _bandwidthLimitMbps;
     private int _missingDisplayReported;
@@ -61,6 +64,18 @@ public sealed class ScreenStreamer : IDisposable
         Volatile.Write(
             ref _bandwidthLimitMbps,
             bandwidthLimitMbps is 5 or 15 ? bandwidthLimitMbps : 0);
+    }
+
+    public void ConfigureTargetFps(int fps)
+    {
+        Volatile.Write(
+            ref _targetStreamFps,
+            Math.Clamp(fps, MinimumStreamFps, MaximumStreamFps));
+    }
+
+    private int GetTargetStreamFps()
+    {
+        return Volatile.Read(ref _targetStreamFps);
     }
 
     public void Stop()
@@ -339,6 +354,7 @@ public sealed class ScreenStreamer : IDisposable
             captureTask = CreateCaptureTask(nextBufferIndex, useH264);
             var activeQuality = -1;
             var activeBandwidthLimit = -1;
+            var activeFrameRate = -1;
             var activeFrameSize = Size.Empty;
             var lastEncoderConfigurationAt = 0L;
             ConcurrentQueue<(double CaptureMilliseconds, long SubmittedAt)>?
@@ -351,6 +367,7 @@ public sealed class ScreenStreamer : IDisposable
                 }
 
                 var frameStart = Stopwatch.GetTimestamp();
+                var targetFrameRate = GetTargetStreamFps();
                 var (capturedFrame, captureMilliseconds) = await captureTask;
                 if (capturedFrame is null)
                 {
@@ -377,7 +394,8 @@ public sealed class ScreenStreamer : IDisposable
                     var sizeChanged = frameSize != activeFrameSize;
                     var settingsChanged =
                         quality != activeQuality ||
-                        bandwidthLimit != activeBandwidthLimit;
+                        bandwidthLimit != activeBandwidthLimit ||
+                        targetFrameRate != activeFrameRate;
                     var settingsDebounced =
                         lastEncoderConfigurationAt == 0 ||
                         Stopwatch.GetElapsedTime(lastEncoderConfigurationAt)
@@ -403,7 +421,8 @@ public sealed class ScreenStreamer : IDisposable
                                 ffmpegPath!,
                                 capturedFrame.Buffer.Bitmap.Size,
                                 quality,
-                                bandwidthLimit);
+                                bandwidthLimit,
+                                targetFrameRate);
                         }
                         catch (Exception ex) when (
                             ex is InvalidOperationException or Win32Exception or IOException)
@@ -425,6 +444,7 @@ public sealed class ScreenStreamer : IDisposable
                         {
                             activeQuality = quality;
                             activeBandwidthLimit = bandwidthLimit;
+                            activeFrameRate = targetFrameRate;
                             activeFrameSize = frameSize;
                             lastEncoderConfigurationAt = Stopwatch.GetTimestamp();
                             encoderCaptureTimes =
@@ -535,7 +555,8 @@ public sealed class ScreenStreamer : IDisposable
                 }
 
                 var elapsed = Stopwatch.GetElapsedTime(frameStart);
-                var remaining = 1_000d / TargetStreamFps - elapsed.TotalMilliseconds;
+                var remaining =
+                    1_000d / targetFrameRate - elapsed.TotalMilliseconds;
                 if (remaining > 0)
                 {
                     await Task.Delay(TimeSpan.FromMilliseconds(remaining), cancellationToken);
@@ -618,6 +639,7 @@ public sealed class ScreenStreamer : IDisposable
             directCapture: true);
         var activeQuality = -1;
         var activeBandwidthLimit = -1;
+        var activeFrameRate = -1;
         var lastEncoderConfigurationAt = 0L;
 
         try
@@ -628,13 +650,15 @@ public sealed class ScreenStreamer : IDisposable
                 {
                     activeQuality = Volatile.Read(ref _quality);
                     activeBandwidthLimit = Volatile.Read(ref _bandwidthLimitMbps);
+                    activeFrameRate = GetTargetStreamFps();
                     lastEncoderConfigurationAt = Stopwatch.GetTimestamp();
                     encoder = FfmpegNvencEncoder.StartDesktopDuplication(
                         ffmpegPath,
                         outputIndex,
                         frameSize,
                         activeQuality,
-                        activeBandwidthLimit);
+                        activeBandwidthLimit,
+                        activeFrameRate);
 
                     var firstAccessUnit = new TaskCompletionSource<byte[]>(
                         TaskCreationOptions.RunContinuationsAsynchronously);
@@ -704,9 +728,11 @@ public sealed class ScreenStreamer : IDisposable
 
                 var quality = Volatile.Read(ref _quality);
                 var bandwidthLimit = Volatile.Read(ref _bandwidthLimitMbps);
+                var targetFrameRate = GetTargetStreamFps();
                 var settingsChanged =
                     quality != activeQuality ||
-                    bandwidthLimit != activeBandwidthLimit;
+                    bandwidthLimit != activeBandwidthLimit ||
+                    targetFrameRate != activeFrameRate;
                 var settingsDebounced =
                     Stopwatch.GetElapsedTime(lastEncoderConfigurationAt)
                         .TotalMilliseconds >= 500;
@@ -951,7 +977,8 @@ public sealed class ScreenStreamer : IDisposable
 
             var maxFrameBytes = frame.BandwidthLimitMbps == 0
                 ? int.MaxValue
-                : (int)(frame.BandwidthLimitMbps * 1_000_000d / 8 / TargetStreamFps * 0.95);
+                : (int)(frame.BandwidthLimitMbps * 1_000_000d / 8 /
+                    GetTargetStreamFps() * 0.95);
             var maxDimension = Math.Max(
                 frame.Buffer.Bitmap.Width,
                 frame.Buffer.Bitmap.Height);
