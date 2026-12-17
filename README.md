@@ -11,22 +11,22 @@ RemoteView tạo một virtual display Windows trên mạng LAN. Host Windows c�
 
 ## File đã build
 
-- Windows installer: `dist\Installer\RemoteView-Setup-1.2.0.exe`
-- Android APK: `dist\AndroidClient\RemoteView.apk` (Client 1.2.0)
-- Windows standalone: `dist\WindowsHost\RemoteView.Host-1.2.0.exe` (cùng thư mục với `Install-Driver.ps1`)
+- Windows installer: `dist\Installer\RemoteView-Setup-1.2.1.exe`
+- Android APK: `dist\AndroidClient\RemoteView.apk` (Client 1.2.1)
+- Windows standalone: `dist\WindowsHost\RemoteView.Host-1.2.1.exe` (cùng thư mục với `Install-Driver.ps1`)
 
-Chạy `RemoteView-Setup-1.2.0.exe` bằng quyền Administrator. Host và Android Client cùng phiên bản 1.2.0. Để dùng NVENC, cài FFmpeg có encoder `h264_nvenc` và thêm `ffmpeg.exe` vào `PATH`; Host không đóng gói FFmpeg và tự chuyển sang JPEG nếu NVENC không khả dụng. Virtual Display Driver chỉ được tải, xác minh chữ ký/checksum và cài bằng nefcon khi client đầu tiên kết nối; không cần bật test signing hoặc tắt Secure Boot.
+Chạy `RemoteView-Setup-1.2.1.exe` bằng quyền Administrator. Host và Android Client cùng phiên bản 1.2.1. Để dùng NVENC, cài FFmpeg có encoder `h264_nvenc` và thêm `ffmpeg.exe` vào `PATH`; Host không đóng gói FFmpeg và tự chuyển sang JPEG nếu NVENC không khả dụng. Virtual Display Driver chỉ được tải, xác minh chữ ký/checksum và cài bằng nefcon khi client đầu tiên kết nối; không cần bật test signing hoặc tắt Secure Boot.
 
 Cài `RemoteView.apk` trên Android bằng Android Studio hoặc `adb install -r RemoteView.apk`. Mở app, chạm host trong danh sách để kết nối. Nếu router chặn multicast/broadcast, nhập IP Windows host trong ô fallback rồi bấm `Kết nối IP host`.
 
 ## Phiên bản
 Yêu cầu nâng phiên bản nhỏ mỗi lần chỉnh sửa (ví dụ 1.1.1 lên 1.1.2)
 
-v1.2.0 tối ưu capture DXGI và cấu hình NVENC độ trễ thấp để xử lý vấn đề FPS/độ trễ.
+v1.2.0 tối ưu capture DXGI và cấu hình NVENC độ trễ thấp để xử lý vấn đề FPS/độ trễ. v1.2.1 là bản thử nghiệm stream theo refresh rate thiết bị, giới hạn tối đa 120 FPS.
 
 ## Luồng
 
-1. `RemoteView-Setup-1.2.0.exe` cài WindowsHost mà không khởi động Virtual Display Driver.
+1. `RemoteView-Setup-1.2.1.exe` cài WindowsHost mà không khởi động Virtual Display Driver.
 2. WindowsHost quảng bá host bằng multicast UDP 5001 và chờ client.
 3. Android tự tìm host và hiển thị tên/IP.
 4. Android tự đọc độ phân giải vật lý/tần số quét rồi chạm host.
@@ -34,7 +34,7 @@ v1.2.0 tối ưu capture DXGI và cấu hình NVENC độ trễ thấp để x�
 6. WindowsHost cài driver nếu cần, bật monitor theo cấu hình Android và stream qua TCP 5003.
 7. Android gửi heartbeat mỗi 2 giây; nếu Host không nhận heartbeat trong 8 giây, Host xem client đã offline và đóng virtual display nếu không còn client nào. Ngắt kết nối bình thường cũng đóng màn ảo. Android bỏ frame cũ khi giải mã chậm; thanh chất lượng chỉ đổi mức nén, không đảm bảo tăng FPS; giới hạn mạng 5 Mbps, 15 Mbps hoặc không giới hạn.
 
-Windows Host và Android Client hiện phát hành phiên bản `1.2.0`. Host hiển thị địa chỉ IPv4, cho phép bật/tắt khởi động cùng Windows và ghi lịch sử kết nối/ngắt kết nối tại `%ProgramData%\RemoteView\host.log`; chỉ cho phép một Host chạy mỗi máy. Đóng cửa sổ Host cho phép thu xuống khay hoặc thoát hoàn toàn, có tùy chọn ghi nhớ. Giao diện Host và Client dùng nền sáng, màu nhấn teal `#18E0D9` và overlay `#8718E0D9`. Lỗi cài driver được ghi tại `%ProgramData%\RemoteView\driver-install-details.log`; Code 43 được khôi phục bằng cách tạo lại device node và đưa cấu hình về 1920x1080@60, nhưng monitor chỉ bật sau khi client kết nối.
+Windows Host và Android Client hiện phát hành phiên bản `1.2.1` (thử nghiệm). Host hiển thị địa chỉ IPv4, cho phép bật/tắt khởi động cùng Windows và ghi lịch sử kết nối/ngắt kết nối tại `%ProgramData%\RemoteView\host.log`; chỉ cho phép một Host chạy mỗi máy. Đóng cửa sổ Host cho phép thu xuống khay hoặc thoát hoàn toàn, có tùy chọn ghi nhớ. Giao diện Host và Client dùng nền sáng, màu nhấn teal `#18E0D9` và overlay `#8718E0D9`. Lỗi cài driver được ghi tại `%ProgramData%\RemoteView\driver-install-details.log`; Code 43 được khôi phục bằng cách tạo lại device node và đưa cấu hình về 1920x1080@60, nhưng monitor chỉ bật sau khi client kết nối.
 
 Trong khi stream, Host ghi thống kê DXGI/NVENC trực tiếp hoặc capture+scale, pipeline H.264/NVENC hay JPEG và gửi TCP mỗi 5 giây vào `%ProgramData%\RemoteView\host.log`. Android ghi thời gian nhận/giải mã và frame bị thay thế mỗi 5 giây vào thư mục `Downloads` với tên `RemoteView-stream-*.log`; đồng thời giữ bản trong thư mục riêng của ứng dụng. Host ưu tiên DXGI Desktop Duplication trực tiếp sang NVENC; encoder đặt tune ultra-low-latency, delay/lookahead bằng 0 và một surface để hạn chế frame chờ. Fallback GDI/NVENC vẫn được giữ lại.
 

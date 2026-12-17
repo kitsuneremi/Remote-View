@@ -45,7 +45,7 @@ public sealed class MainForm : Form
         _startedAtWindows = startedAtWindows;
         _screenStreamer = new ScreenStreamer(message =>
             BeginInvoke(() => AppendLog(message)));
-        var hostVersion = typeof(MainForm).Assembly.GetName().Version?.ToString(3) ?? "1.2.0";
+        var hostVersion = typeof(MainForm).Assembly.GetName().Version?.ToString(3) ?? "1.2.1";
         Text = $"RemoteView Host v{hostVersion}";
         Width = 900;
         Height = 640;
