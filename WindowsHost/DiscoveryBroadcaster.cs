@@ -13,12 +13,14 @@ public sealed class DiscoveryBroadcaster : IDisposable
     private readonly UdpClient _socket = new(AddressFamily.InterNetwork);
     private readonly IPEndPoint _multicast = new(MulticastAddress, DiscoveryPort);
     private readonly IPEndPoint _broadcast = new(IPAddress.Broadcast, DiscoveryPort);
+    private readonly TailscalePeerDiscovery _tailscalePeerDiscovery;
     private CancellationTokenSource? _cancellation;
     private Task? _task;
 
-    public DiscoveryBroadcaster()
+    public DiscoveryBroadcaster(Action<string> onStatus)
     {
         _socket.EnableBroadcast = true;
+        _tailscalePeerDiscovery = new TailscalePeerDiscovery(onStatus);
     }
 
     public void Start()
@@ -65,6 +67,10 @@ public sealed class DiscoveryBroadcaster : IDisposable
                 }
 
                 await SendDirectedBroadcastsAsync(payload, cancellationToken);
+                await _tailscalePeerDiscovery.SendDiscoveryAsync(
+                    _socket,
+                    payload,
+                    cancellationToken);
                 await Task.Delay(1_000, cancellationToken);
             }
             catch (OperationCanceledException)

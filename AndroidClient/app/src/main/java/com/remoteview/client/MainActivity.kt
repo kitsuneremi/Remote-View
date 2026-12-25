@@ -14,8 +14,11 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.Display
 import android.view.Gravity
+import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
@@ -26,7 +29,6 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.ArrayAdapter
-import android.widget.AdapterView
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -35,21 +37,33 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.SeekBar
-import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import android.text.InputType
+import android.text.InputFilter
+import android.view.inputmethod.InputMethodManager
+import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
+    private enum class ControlMode {
+        TOUCHPAD,
+        JOYSTICK,
+        DISABLED
+    }
+
     private lateinit var hostListView: ListView
     private lateinit var statusView: TextView
     private lateinit var displayInfoView: TextView
     private lateinit var streamView: ImageView
     private lateinit var streamTextureView: TextureView
+    private lateinit var streamInputView: View
+    private lateinit var rootView: FrameLayout
     private lateinit var menuPanel: LinearLayout
     private lateinit var menuToggle: ImageButton
     private lateinit var menuOpacity: SeekBar
@@ -59,10 +73,15 @@ class MainActivity : Activity() {
     private lateinit var manualAddButton: ImageButton
     private lateinit var disconnectButton: Button
     private lateinit var statsToggle: Button
+    private lateinit var audioToggle: Button
     private lateinit var statsView: TextView
     private lateinit var streamQuality: SeekBar
     private lateinit var streamQualityValue: TextView
-    private lateinit var bandwidthLimit: Spinner
+    private lateinit var bandwidthLimit: SeekBar
+    private lateinit var bandwidthLimitValue: TextView
+    private lateinit var controlModeButton: Button
+    private lateinit var keyboardButton: Button
+    private lateinit var joystickView: JoystickView
 
     private val hosts = mutableListOf<HostInfo>()
     private val manualHosts = mutableSetOf<String>()
@@ -78,7 +97,11 @@ class MainActivity : Activity() {
     private var refreshRate = 60
     private var densityDpi = 0
     private var streamQualitySetting = 65
-    private var bandwidthLimitMbps = 0
+    private var bandwidthLimitMbps = 15
+    private var audioEnabled = true
+    private var controlMode = ControlMode.TOUCHPAD
+    @Volatile
+    private var remoteInputSender: RemoteInputSender? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var dragStartRawX = 0f
@@ -87,12 +110,48 @@ class MainActivity : Activity() {
     private var dragStartTop = 0
     private var draggedMenuIcon = false
     private var touchSlop = 0
+    private var touchDownX = 0f
+    private var touchDownY = 0f
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+    private var touchMoved = false
+    private var rightButtonPressed = false
+    private var joystickAxisX = 0f
+    private var joystickAxisY = 0f
+    private val longPressRunnable = Runnable {
+        if (controlMode == ControlMode.TOUCHPAD &&
+            !touchMoved &&
+            connectedHost != null
+        ) {
+            rightButtonPressed = true
+            remoteInputSender?.setButton("RIGHT", true)
+        }
+    }
+    private val joystickMoveRunnable = object : Runnable {
+        override fun run() {
+            val sender = remoteInputSender ?: return
+            if (controlMode != ControlMode.JOYSTICK ||
+                (abs(joystickAxisX) < JOYSTICK_DEAD_ZONE &&
+                    abs(joystickAxisY) < JOYSTICK_DEAD_ZONE)
+            ) {
+                return
+            }
+            sender.moveBy(
+                (joystickAxisX * JOYSTICK_AXIS_SCALE).roundToInt(),
+                (joystickAxisY * JOYSTICK_AXIS_SCALE).roundToInt()
+            )
+            mainHandler.postDelayed(this, JOYSTICK_REPEAT_INTERVAL_MS)
+        }
+    }
 
     private var statsVisible = false
     private var sessionStartedAt = 0L
     private var lastStatsUpdate = 0L
     private val framesReceived = AtomicInteger()
     private val bytesReceived = AtomicLong()
+    private val latencyMilliseconds = AtomicLong(-1)
+    private val packetLossSnapshot = AtomicReference<PacketLossSnapshot?>()
+    private val audioPlaybackBufferStats = AtomicReference<AudioBufferStats?>()
     private var lastFramesReceived = 0
     private var lastBytesReceived = 0L
     private val frameLock = Any()
@@ -137,11 +196,14 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        rootView = findViewById(R.id.root)
         hostListView = findViewById(R.id.host_list)
         statusView = findViewById(R.id.status)
         displayInfoView = findViewById(R.id.display_info)
         streamView = findViewById(R.id.stream_view)
         streamTextureView = findViewById(R.id.stream_texture)
+        streamInputView = findViewById(R.id.stream_input)
+        streamInputView.setOnTouchListener(::onStreamTouch)
         streamTextureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(
                 surfaceTexture: SurfaceTexture,
@@ -176,10 +238,14 @@ class MainActivity : Activity() {
         manualAddButton = findViewById(R.id.manual_add)
         disconnectButton = findViewById(R.id.disconnect_button)
         statsToggle = findViewById(R.id.stats_toggle)
+        audioToggle = findViewById(R.id.audio_toggle)
         statsView = findViewById(R.id.stats_view)
         streamQuality = findViewById(R.id.stream_quality)
         streamQualityValue = findViewById(R.id.stream_quality_value)
         bandwidthLimit = findViewById(R.id.bandwidth_limit)
+        bandwidthLimitValue = findViewById(R.id.bandwidth_limit_value)
+        controlModeButton = findViewById(R.id.control_mode)
+        keyboardButton = findViewById(R.id.keyboard_button)
         menuToggle.visibility = View.GONE
         statsView.visibility = View.GONE
 
@@ -192,6 +258,9 @@ class MainActivity : Activity() {
         manualAddButton.setOnClickListener { showManualHostDialog() }
         disconnectButton.setOnClickListener { disconnect() }
         statsToggle.setOnClickListener { toggleStats() }
+        audioToggle.setOnClickListener { toggleAudio() }
+        controlModeButton.setOnClickListener { toggleControlMode() }
+        keyboardButton.setOnClickListener { showKeyboardDialog() }
 
         menuToggle.setOnClickListener {
             val shouldOpen = menuPanel.visibility != View.VISIBLE
@@ -214,20 +283,30 @@ class MainActivity : Activity() {
         })
 
         val streamPreferences = getSharedPreferences("stream-settings", Context.MODE_PRIVATE)
+        audioEnabled = streamPreferences.getBoolean("audio_enabled", true)
+        updateAudioToggleText()
         streamQualitySetting = streamPreferences.getInt("quality", 65).coerceIn(0, 100)
-        bandwidthLimitMbps = streamPreferences.getInt("bandwidth_mbps", 0)
-            .takeIf { it == 0 || it == 5 || it == 15 } ?: 0
+        val savedBandwidthLimit = streamPreferences.getInt("bandwidth_mbps", 15)
+        val isBandwidthSliderInitialized =
+            streamPreferences.getBoolean("bandwidth_slider_initialized", false)
+        bandwidthLimitMbps = if (!isBandwidthSliderInitialized && savedBandwidthLimit == 0) {
+            15
+        } else {
+            savedBandwidthLimit.coerceIn(0, 50)
+        }
+        streamPreferences.edit()
+            .putInt("bandwidth_mbps", bandwidthLimitMbps)
+            .putBoolean("bandwidth_slider_initialized", true)
+            .apply()
         streamQuality.progress = streamQualitySetting
         streamQualityValue.text = "$streamQualitySetting%"
-        bandwidthLimit.setSelection(
-            when (bandwidthLimitMbps) {
-                5 -> 0
-                15 -> 1
-                else -> 2
-            }
-        )
+        bandwidthLimit.progress = bandwidthLimitMbps
+        bandwidthLimitValue.text = formatBandwidthLimit(bandwidthLimitMbps)
         streamQuality.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) {
+                    return
+                }
                 streamQualitySetting = progress
                 streamQualityValue.text = "$progress%"
                 streamPreferences.edit().putInt("quality", progress).apply()
@@ -237,24 +316,38 @@ class MainActivity : Activity() {
             override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
             override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
         })
-        bandwidthLimit.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(
-                parent: AdapterView<*>?,
-                view: View?,
-                position: Int,
-                id: Long
-            ) {
-                bandwidthLimitMbps = when (position) {
-                    0 -> 5
-                    1 -> 15
-                    else -> 0
+        bandwidthLimit.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) {
+                    bandwidthLimitMbps = progress
+                    bandwidthLimitValue.text = formatBandwidthLimit(progress)
+                    streamPreferences.edit().putInt("bandwidth_mbps", progress).apply()
+                    scheduleStreamSettingsUpdate()
                 }
-                streamPreferences.edit().putInt("bandwidth_mbps", bandwidthLimitMbps).apply()
-                scheduleStreamSettingsUpdate()
             }
 
-            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+        })
+
+        joystickView = JoystickView(this).apply {
+            visibility = View.GONE
+            onAxisChanged = { x, y ->
+                joystickAxisX = x
+                joystickAxisY = y
+                mainHandler.removeCallbacks(joystickMoveRunnable)
+                if (abs(x) >= JOYSTICK_DEAD_ZONE || abs(y) >= JOYSTICK_DEAD_ZONE) {
+                    mainHandler.post(joystickMoveRunnable)
+                }
+            }
         }
+        rootView.addView(
+            joystickView,
+            FrameLayout.LayoutParams(dp(184), dp(184), Gravity.BOTTOM or Gravity.START).apply {
+                marginStart = dp(24)
+                bottomMargin = dp(24)
+            }
+        )
 
         readDisplayInfo()
         discoveryReceiver = HostDiscoveryReceiver(this, ::onHostFound, ::showError)
@@ -313,55 +406,32 @@ class MainActivity : Activity() {
         try {
             Thread {
                 try {
+                    val frameRate = streamFrameRate()
                     ConnectionRequester.request(
                         host,
                         displayWidth,
                         displayHeight,
-                        streamFrameRate(),
+                        frameRate,
                         streamQualitySetting,
                         bandwidthLimitMbps
                     )
-                    val logFile = java.io.File(
-                        getExternalFilesDir(null) ?: filesDir,
-                        "logs/stream-performance.log"
-                    )
-                    val receiver = StreamReceiver(this, logFile, streamFrameRate())
-                    streamReceiver = receiver
+                    remoteInputSender?.close()
+                    remoteInputSender = RemoteInputSender(host, onError = { ex ->
+                        Log.e("RemoteView.Input", "Không gửi được lệnh điều khiển", ex)
+                        showError(
+                            IOException(
+                                "Không gửi được lệnh điều khiển tới Host. " +
+                                    "Kiểm tra kết nối mạng.",
+                                ex
+                            )
+                        )
+                    })
                     connectedHost = host
                     runOnUiThread {
                         showStreamView()
                         startSessionStats()
                     }
-
-                    receiver.receive(
-                        host,
-                        videoSurfaceProvider = { videoSurface?.takeIf { it.isValid } },
-                        onFrame = { bitmap -> queueFrame(host, bitmap) },
-                        onVideoFrameRendered = {
-                            framesReceived.incrementAndGet()
-                            runOnUiThread {
-                                if (connectedHost == host && h264VideoActive) {
-                                    streamView.visibility = View.GONE
-                                }
-                            }
-                        },
-                        onVideoModeChanged = { enabled ->
-                            runOnUiThread {
-                                h264VideoActive = enabled
-                                if (!enabled) {
-                                    streamView.visibility = View.VISIBLE
-                                }
-                            }
-                        },
-                        onBytesReceived = { frameSize ->
-                            bytesReceived.addAndGet(frameSize.toLong())
-                        },
-                        onError = { ex ->
-                            if (connectedHost == host) {
-                                handleConnectionFailure(ex)
-                            }
-                        }
-                    )
+                    startStreamReceiver(host, frameRate)
                 } catch (ex: Exception) {
                     if (connectedHost == host) {
                         handleConnectionFailure(ex)
@@ -375,16 +445,67 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun startStreamReceiver(host: HostInfo, frameRate: Int) {
+        val logFile = java.io.File(
+            getExternalFilesDir(null) ?: filesDir,
+            "logs/stream-performance.log"
+        )
+        val receiver = StreamReceiver(this, logFile, frameRate)
+        receiver.setAudioEnabled(audioEnabled)
+        streamReceiver = receiver
+        Thread {
+            receiver.receive(
+                host,
+                videoSurfaceProvider = { videoSurface?.takeIf { it.isValid } },
+                onFrame = { bitmap -> queueFrame(host, bitmap) },
+                onVideoFrameRendered = {
+                    framesReceived.incrementAndGet()
+                    runOnUiThread {
+                        if (connectedHost == host && h264VideoActive) {
+                            streamView.visibility = View.GONE
+                        }
+                    }
+                },
+                onVideoModeChanged = { enabled ->
+                    runOnUiThread {
+                        h264VideoActive = enabled
+                        if (!enabled) {
+                            streamView.visibility = View.VISIBLE
+                        }
+                    }
+                },
+                onBytesReceived = { frameSize ->
+                    bytesReceived.addAndGet(frameSize.toLong())
+                },
+                onLatencyUpdated = { latency ->
+                    latencyMilliseconds.set(latency ?: -1)
+                },
+                onPacketLossUpdated = { packetLoss ->
+                    packetLossSnapshot.set(packetLoss)
+                },
+                onAudioBufferStatsUpdated = { bufferStats ->
+                    audioPlaybackBufferStats.set(bufferStats)
+                },
+                onError = { ex ->
+                    if (connectedHost == host) {
+                        handleConnectionFailure(ex)
+                    }
+                }
+            )
+        }.start()
+    }
+
     private fun handleConnectionFailure(ex: Exception) {
         runOnUiThread {
-            val host = connectedHost
             connectedHost = null
             streamReceiver?.stop()
             streamReceiver = null
+            remoteInputSender?.close()
+            remoteInputSender = null
             clearFrameQueue()
+            stopSessionStats()
             showHostMenu()
             showError(ex)
-            host?.let(::notifyHostDisconnected)
         }
     }
 
@@ -418,7 +539,7 @@ class MainActivity : Activity() {
 
     private fun showManualHostDialog() {
         val input = EditText(this).apply {
-            hint = "192.168.1.10"
+            hint = "100.x.y.z hoặc host.tailnet.ts.net"
             setPadding(dp(16), dp(12), dp(16), dp(12))
         }
 
@@ -427,14 +548,14 @@ class MainActivity : Activity() {
             .setView(input)
             .setPositiveButton("Thêm") { _, _ ->
                 val address = input.text.toString().trim()
-                if (!isValidIpv4(address)) {
-                    showError(IllegalArgumentException("IP không hợp lệ"))
+                if (!isValidHostAddress(address)) {
+                    showError(IllegalArgumentException("IP hoặc tên host không hợp lệ"))
                     return@setPositiveButton
                 }
 
                 manualHosts.add(address)
-                val host = HostInfo("Host thủ công", address, 5002)
-                val existing = hosts.indexOfFirst { it.address == address }
+                val host = HostInfo("Host thủ công (LAN/Tailscale)", address, 5002)
+                val existing = hosts.indexOfFirst { it.address.equals(address, ignoreCase = true) }
                 if (existing >= 0) {
                     hosts[existing] = host
                 } else {
@@ -460,6 +581,21 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun isValidHostAddress(address: String): Boolean {
+        if (isValidIpv4(address)) {
+            return true
+        }
+        if (address.length !in 1..253 || address.contains(':')) {
+            return false
+        }
+        return address.split('.').all { label ->
+            label.length in 1..63 &&
+                label.first().isLetterOrDigit() &&
+                label.last().isLetterOrDigit() &&
+                label.all { it.isLetterOrDigit() || it == '-' }
+        }
+    }
+
     private fun showStreamView() {
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         h264VideoActive = false
@@ -469,6 +605,7 @@ class MainActivity : Activity() {
         menuToggle.visibility = View.VISIBLE
         menuPanel.visibility = View.GONE
         statsView.visibility = if (statsVisible) View.VISIBLE else View.GONE
+        updateControlModeUi()
         menuPanel.post { updateMenuPosition() }
         enterImmersiveMode()
     }
@@ -477,6 +614,11 @@ class MainActivity : Activity() {
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         h264VideoActive = false
         streamView.visibility = View.GONE
+        streamInputView.visibility = View.GONE
+        joystickView.visibility = View.GONE
+        controlMode = ControlMode.TOUCHPAD
+        updateControlModeUi()
+        mainHandler.removeCallbacks(joystickMoveRunnable)
         hostUi.visibility = View.VISIBLE
         connectedUi.visibility = View.GONE
         menuToggle.visibility = View.GONE
@@ -497,6 +639,8 @@ class MainActivity : Activity() {
         connectedHost = null
         streamReceiver?.stop()
         streamReceiver = null
+        remoteInputSender?.close()
+        remoteInputSender = null
         clearFrameQueue()
         stopSessionStats()
         showHostMenu()
@@ -521,6 +665,236 @@ class MainActivity : Activity() {
         mainHandler.postDelayed(streamSettingsRunnable, STREAM_SETTINGS_DEBOUNCE_MS)
     }
 
+    private fun toggleControlMode() {
+        mainHandler.removeCallbacks(longPressRunnable)
+        mainHandler.removeCallbacks(joystickMoveRunnable)
+        remoteInputSender?.releaseAll()
+        rightButtonPressed = false
+        touchMoved = false
+        joystickAxisX = 0f
+        joystickAxisY = 0f
+        controlMode = when (controlMode) {
+            ControlMode.TOUCHPAD -> ControlMode.JOYSTICK
+            ControlMode.JOYSTICK -> ControlMode.DISABLED
+            ControlMode.DISABLED -> ControlMode.TOUCHPAD
+        }
+        updateControlModeUi()
+    }
+
+    private fun updateControlModeUi() {
+        controlModeButton.text = when (controlMode) {
+            ControlMode.TOUCHPAD -> "Điều khiển: touchpad"
+            ControlMode.JOYSTICK -> "Điều khiển: joystick"
+            ControlMode.DISABLED -> "Điều khiển: tắt"
+        }
+        val connected = connectedHost != null
+        streamInputView.visibility =
+            if (connected && controlMode == ControlMode.TOUCHPAD) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+        joystickView.visibility =
+            if (connected && controlMode == ControlMode.JOYSTICK) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+        keyboardButton.isEnabled = controlMode != ControlMode.DISABLED
+    }
+
+    private fun showKeyboardDialog() {
+        if (controlMode == ControlMode.DISABLED) {
+            return
+        }
+        val input = EditText(this).apply {
+            hint = "Nhập nội dung để gửi tới Host"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            filters = arrayOf(InputFilter.LengthFilter(128))
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Bàn phím Host")
+            .setView(input)
+            .setPositiveButton("Gửi", null)
+            .setNegativeButton("Đóng", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                try {
+                    remoteInputSender?.sendText(input.text.toString())
+                    dialog.dismiss()
+                } catch (ex: Exception) {
+                    showError(ex)
+                }
+            }
+            input.requestFocus()
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                .showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+        }
+        dialog.show()
+    }
+
+    private fun onStreamTouch(view: View, event: MotionEvent): Boolean {
+        if (controlMode != ControlMode.TOUCHPAD || connectedHost == null) {
+            return false
+        }
+        return try {
+            handleStreamTouchEvent(view, event)
+        } catch (ex: RuntimeException) {
+            Log.e("RemoteView.Input", "Lỗi khi xử lý thao tác chạm", ex)
+            mainHandler.removeCallbacks(longPressRunnable)
+            mainHandler.removeCallbacks(joystickMoveRunnable)
+            rightButtonPressed = false
+            joystickAxisX = 0f
+            joystickAxisY = 0f
+            showError(ex)
+            true
+        }
+    }
+
+    private fun handleStreamTouchEvent(view: View, event: MotionEvent): Boolean {
+        if (!event.x.isFinite() || !event.y.isFinite()) {
+            Log.w("RemoteView.Input", "Bỏ qua thao tác chạm có tọa độ không hợp lệ")
+            return true
+        }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touchDownX = event.x
+                touchDownY = event.y
+                lastTouchX = event.x
+                lastTouchY = event.y
+                touchMoved = false
+                rightButtonPressed = false
+                mainHandler.removeCallbacks(longPressRunnable)
+                mainHandler.postDelayed(longPressRunnable, LONG_PRESS_DURATION_MS)
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (abs(event.x - touchDownX) > touchSlop ||
+                    abs(event.y - touchDownY) > touchSlop
+                ) {
+                    touchMoved = true
+                    mainHandler.removeCallbacks(longPressRunnable)
+                }
+                if (touchMoved) {
+                    sendTouchpadDelta(event.x - lastTouchX, event.y - lastTouchY)
+                }
+                lastTouchX = event.x
+                lastTouchY = event.y
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                mainHandler.removeCallbacks(longPressRunnable)
+                if (touchMoved) {
+                    sendTouchpadDelta(event.x - lastTouchX, event.y - lastTouchY)
+                }
+                if (rightButtonPressed) {
+                    remoteInputSender?.setButton("RIGHT", false)
+                    rightButtonPressed = false
+                } else if (!touchMoved) {
+                    view.performClick()
+                    remoteInputSender?.setButton("LEFT", true)
+                    remoteInputSender?.setButton("LEFT", false)
+                }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                mainHandler.removeCallbacks(longPressRunnable)
+                if (rightButtonPressed) {
+                    remoteInputSender?.setButton("RIGHT", false)
+                    rightButtonPressed = false
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun sendTouchpadDelta(dx: Float, dy: Float) {
+        remoteInputSender?.moveTouchpadBy(dx.roundToInt(), dy.roundToInt())
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (controlMode == ControlMode.DISABLED) {
+            return super.onKeyDown(keyCode, event)
+        }
+        val virtualKey = toWindowsVirtualKey(keyCode) ?: return super.onKeyDown(keyCode, event)
+        val sender = remoteInputSender ?: return super.onKeyDown(keyCode, event)
+        sender.setKey(virtualKey, true)
+        return true
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (controlMode == ControlMode.DISABLED) {
+            return super.onKeyUp(keyCode, event)
+        }
+        val virtualKey = toWindowsVirtualKey(keyCode) ?: return super.onKeyUp(keyCode, event)
+        val sender = remoteInputSender ?: return super.onKeyUp(keyCode, event)
+        sender.setKey(virtualKey, false)
+        return true
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (controlMode != ControlMode.DISABLED &&
+            event.action == MotionEvent.ACTION_MOVE &&
+            event.isFromSource(InputDevice.SOURCE_JOYSTICK)
+        ) {
+            val x = event.getAxisValue(MotionEvent.AXIS_X).coerceIn(-1f, 1f)
+            val y = event.getAxisValue(MotionEvent.AXIS_Y).coerceIn(-1f, 1f)
+            if (abs(x) >= JOYSTICK_DEAD_ZONE || abs(y) >= JOYSTICK_DEAD_ZONE) {
+                remoteInputSender?.moveBy(
+                    (x * JOYSTICK_AXIS_SCALE).roundToInt(),
+                    (y * JOYSTICK_AXIS_SCALE).roundToInt()
+                )
+            }
+            return remoteInputSender != null
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
+
+    private fun toWindowsVirtualKey(keyCode: Int): Int? {
+        if (keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) {
+            return 'A'.code + keyCode - KeyEvent.KEYCODE_A
+        }
+        if (keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) {
+            return 0x30 + if (keyCode == KeyEvent.KEYCODE_0) {
+                0
+            } else {
+                keyCode - KeyEvent.KEYCODE_1 + 1
+            }
+        }
+        if (keyCode in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12) {
+            return 0x70 + keyCode - KeyEvent.KEYCODE_F1
+        }
+        return when (keyCode) {
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_BUTTON_START -> 0x0D
+            KeyEvent.KEYCODE_TAB, KeyEvent.KEYCODE_BUTTON_SELECT -> 0x09
+            KeyEvent.KEYCODE_DEL -> 0x08
+            KeyEvent.KEYCODE_FORWARD_DEL -> 0x2E
+            KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BUTTON_B -> 0x1B
+            KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_BUTTON_A -> 0x20
+            KeyEvent.KEYCODE_DPAD_UP -> 0x26
+            KeyEvent.KEYCODE_DPAD_DOWN -> 0x28
+            KeyEvent.KEYCODE_DPAD_LEFT -> 0x25
+            KeyEvent.KEYCODE_DPAD_RIGHT -> 0x27
+            KeyEvent.KEYCODE_HOME -> 0x24
+            KeyEvent.KEYCODE_MOVE_END -> 0x23
+            KeyEvent.KEYCODE_PAGE_UP -> 0x21
+            KeyEvent.KEYCODE_PAGE_DOWN -> 0x22
+            KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT,
+            KeyEvent.KEYCODE_BUTTON_L1 -> 0x10
+            KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT,
+            KeyEvent.KEYCODE_BUTTON_R1 -> 0x11
+            KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT -> 0x12
+            KeyEvent.KEYCODE_BUTTON_X -> 'E'.code
+            KeyEvent.KEYCODE_BUTTON_Y -> 'Q'.code
+            KeyEvent.KEYCODE_BUTTON_L2 -> 'Z'.code
+            KeyEvent.KEYCODE_BUTTON_R2 -> 'X'.code
+            else -> null
+        }
+    }
+
     private fun toggleStats() {
         statsVisible = !statsVisible
         statsView.visibility = if (statsVisible) View.VISIBLE else View.GONE
@@ -534,6 +908,9 @@ class MainActivity : Activity() {
         lastStatsUpdate = now
         framesReceived.set(0)
         bytesReceived.set(0L)
+        latencyMilliseconds.set(-1)
+        packetLossSnapshot.set(null)
+        audioPlaybackBufferStats.set(null)
         lastFramesReceived = 0
         lastBytesReceived = 0L
         mainHandler.removeCallbacks(statsRunnable)
@@ -543,6 +920,9 @@ class MainActivity : Activity() {
 
     private fun stopSessionStats() {
         mainHandler.removeCallbacks(statsRunnable)
+        latencyMilliseconds.set(-1)
+        packetLossSnapshot.set(null)
+        audioPlaybackBufferStats.set(null)
         updateSessionStatsText(0f, 0f, 0L)
     }
 
@@ -551,6 +931,7 @@ class MainActivity : Activity() {
         val intervalMs = now - lastStatsUpdate
         val currentFrames = framesReceived.get()
         val currentBytes = bytesReceived.get()
+        val latency = latencyMilliseconds.get()
         val fps = if (intervalMs > 0) {
             (currentFrames - lastFramesReceived) * 1_000f / intervalMs
         } else {
@@ -563,7 +944,7 @@ class MainActivity : Activity() {
         }
         val sessionSeconds = (now - sessionStartedAt) / 1_000L
 
-        updateSessionStatsText(fps, bytesPerSecond, sessionSeconds)
+        updateSessionStatsText(fps, bytesPerSecond, sessionSeconds, latency)
         lastStatsUpdate = now
         lastFramesReceived = currentFrames
         lastBytesReceived = currentBytes
@@ -572,7 +953,10 @@ class MainActivity : Activity() {
     private fun updateSessionStatsText(
         fps: Float,
         bytesPerSecond: Float,
-        sessionSeconds: Long
+        sessionSeconds: Long,
+        latency: Long = latencyMilliseconds.get(),
+        packetLoss: PacketLossSnapshot? = packetLossSnapshot.get(),
+        audioBuffer: AudioBufferStats? = audioPlaybackBufferStats.get()
     ) {
         val speedKbps = bytesPerSecond * 8f / 1_000f
         val speedText = if (speedKbps >= 1_000f) {
@@ -581,8 +965,46 @@ class MainActivity : Activity() {
             String.format(Locale.US, "%.0f Kbps", speedKbps)
         }
         val fpsText = String.format(Locale.US, "%.1f", fps)
+        val latencyText = if (latency >= 0) "$latency ms" else "--"
+        val packetLossText = packetLoss?.let {
+            String.format(
+                Locale.US,
+                "%.1f%% (%d/%d)",
+                it.percentage,
+                it.lostProbes,
+                it.totalProbes
+            )
+        } ?: "--"
+        val audioTrackQueueText = audioBuffer?.let {
+            "${it.queuedTrackMs}/${it.trackBufferMs}/${it.trackCapacityMs} ms"
+        } ?: "--"
+        val audioSocketQueueText = audioBuffer?.let { "${it.queuedSocketMs} ms" } ?: "--"
+        val audioCaptureToTrackText = audioBuffer?.let {
+            "${it.captureToTrackMs} ms"
+        } ?: "--"
         statsView.text =
-            "FPS: $fpsText\nTốc độ mạng: $speedText\nPhiên: ${formatDuration(sessionSeconds)}"
+            "FPS: $fpsText\nTốc độ mạng: $speedText\nRTT: $latencyText\n" +
+                "Mất gói: $packetLossText\n" +
+                "Audio queue (track/TCP): $audioTrackQueueText / $audioSocketQueueText\n" +
+                "Audio capture-to-track: $audioCaptureToTrackText\n" +
+                "Phiên: ${formatDuration(sessionSeconds)}"
+    }
+
+    private fun toggleAudio() {
+        audioEnabled = !audioEnabled
+        getSharedPreferences("stream-settings", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("audio_enabled", audioEnabled)
+            .apply()
+        updateAudioToggleText()
+        streamReceiver?.setAudioEnabled(audioEnabled)
+        if (!audioEnabled) {
+            audioPlaybackBufferStats.set(null)
+        }
+    }
+
+    private fun updateAudioToggleText() {
+        audioToggle.text = if (audioEnabled) "Âm thanh: bật" else "Âm thanh: tắt"
     }
 
     private fun formatDuration(seconds: Long): String {
@@ -590,6 +1012,13 @@ class MainActivity : Activity() {
         val remainingSeconds = seconds % 60L
         return String.format(Locale.US, "%02d:%02d", minutes, remainingSeconds)
     }
+
+    private fun formatBandwidthLimit(megabitsPerSecond: Int): String =
+        if (megabitsPerSecond == 0) {
+            "Không giới hạn"
+        } else {
+            "$megabitsPerSecond Mbps"
+        }
 
     private fun queueFrame(host: HostInfo, bitmap: Bitmap) {
         if (connectedHost != host) {
@@ -815,8 +1244,12 @@ class MainActivity : Activity() {
         mainHandler.removeCallbacks(refreshRunnable)
         mainHandler.removeCallbacks(statsRunnable)
         mainHandler.removeCallbacks(streamSettingsRunnable)
+        mainHandler.removeCallbacks(longPressRunnable)
+        mainHandler.removeCallbacks(joystickMoveRunnable)
         clearFrameQueue()
         streamReceiver?.stop()
+        remoteInputSender?.close()
+        remoteInputSender = null
         videoSurface?.release()
         videoSurface = null
         connectedHost?.let(::notifyHostDisconnected)
@@ -831,7 +1264,11 @@ class MainActivity : Activity() {
 
     companion object {
         private const val MIN_STREAM_FPS = 30
-        private const val MAX_STREAM_FPS = 120
+        private const val MAX_STREAM_FPS = 90
+        private const val LONG_PRESS_DURATION_MS = 500L
+        private const val JOYSTICK_DEAD_ZONE = 0.12f
+        private const val JOYSTICK_AXIS_SCALE = 1_000
+        private const val JOYSTICK_REPEAT_INTERVAL_MS = 30L
         private const val HOST_REFRESH_INTERVAL_MS = 2_000L
         private const val STATS_INTERVAL_MS = 1_000L
         private const val STREAM_SETTINGS_DEBOUNCE_MS = 150L

@@ -27,8 +27,9 @@ public sealed class MainForm : Form
     private readonly ContextMenuStrip _trayMenu = new();
     private readonly StartupManager _startupManager = new();
     private readonly VirtualMonitorManager _virtualMonitor = new();
-    private readonly DiscoveryBroadcaster _discoveryBroadcaster = new();
+    private readonly DiscoveryBroadcaster _discoveryBroadcaster;
     private readonly ScreenStreamer _screenStreamer;
+    private readonly AudioStreamer _audioStreamer;
     private readonly HashSet<IPAddress> _connectedClientAddresses = new();
     private ConfigListener? _configListener;
     private volatile bool _hasConnectedClients;
@@ -43,9 +44,12 @@ public sealed class MainForm : Form
     public MainForm(bool startedAtWindows = false)
     {
         _startedAtWindows = startedAtWindows;
+        _discoveryBroadcaster = new DiscoveryBroadcaster(AppendLog);
         _screenStreamer = new ScreenStreamer(message =>
             BeginInvoke(() => AppendLog(message)));
-        var hostVersion = typeof(MainForm).Assembly.GetName().Version?.ToString(3) ?? "1.2.1";
+        _audioStreamer = new AudioStreamer(message =>
+            BeginInvoke(() => AppendLog(message)));
+        var hostVersion = typeof(MainForm).Assembly.GetName().Version?.ToString(3) ?? "1.3.0";
         Text = $"RemoteView Host v{hostVersion}";
         Width = 900;
         Height = 640;
@@ -206,12 +210,36 @@ public sealed class MainForm : Form
         {
             AppendLog(ex.Message);
         }
+        try
+        {
+            _audioStreamer.Start();
+        }
+        catch (SocketException ex)
+        {
+            AppendLog($"Không thể mở cổng audio TCP 5004: {ex.Message}");
+        }
         _configListener = new ConfigListener(
             (width, height, fps) => BeginInvoke(() => ApplyConfig(width, height, fps)),
             () => BeginInvoke(DisconnectVirtualMonitor),
-            (address, connected) => BeginInvoke(() => OnClientConnectionChanged(address, connected)),
+            (address, connected) =>
+            {
+                _audioStreamer.SetClientConnected(address, connected);
+                BeginInvoke(() => OnClientConnectionChanged(address, connected));
+            },
             (quality, bandwidthLimitMbps) => BeginInvoke(() =>
-                _screenStreamer.ConfigureStream(quality, bandwidthLimitMbps)));
+                _screenStreamer.ConfigureStream(quality, bandwidthLimitMbps)),
+            (address, message) =>
+            {
+                try
+                {
+                    RemoteInputController.Process(address, message);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or
+                                           System.ComponentModel.Win32Exception)
+                {
+                    BeginInvoke(() => AppendLog($"Không thể điều khiển từ xa: {ex.Message}"));
+                }
+            });
         try
         {
             _configListener.Start();
@@ -220,7 +248,7 @@ public sealed class MainForm : Form
         {
             AppendLog(ex.Message);
         }
-        AppendLog("Đang tìm Android trên mạng LAN...");
+        AppendLog("Đang chờ Android trên mạng LAN hoặc Tailscale...");
     }
 
     private void ApplyConfig(int width, int height, int fps)
@@ -297,6 +325,19 @@ public sealed class MainForm : Form
 
     private void OnClientConnectionChanged(IPAddress address, bool connected)
     {
+        if (!connected)
+        {
+            _screenStreamer.DisconnectClient(address);
+            try
+            {
+                RemoteInputController.ReleaseAllForClient(address);
+            }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                AppendLog($"Không thể nhả phím/chuột sau khi ngắt kết nối: {ex.Message}");
+            }
+        }
+
         if (connected)
         {
             _connectedClientAddresses.Add(address);
@@ -307,14 +348,31 @@ public sealed class MainForm : Form
         }
 
         _hasConnectedClients = _connectedClientAddresses.Count > 0;
+        if (!_hasConnectedClients)
+        {
+            _driverInstallAttempted = false;
+        }
         AppendLog($"Android {address} {(connected ? "đã kết nối" : "đã ngắt kết nối")}.");
     }
 
     private void StopAll()
     {
         _configListener?.Stop();
+        foreach (var address in _connectedClientAddresses)
+        {
+            try
+            {
+                RemoteInputController.ReleaseAllForClient(address);
+            }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                AppendLog($"Không thể nhả phím/chuột khi Host thoát: {ex.Message}");
+            }
+        }
+        _connectedClientAddresses.Clear();
         _discoveryBroadcaster.Stop();
         _screenStreamer.Stop();
+        _audioStreamer.Stop();
         try
         {
             _virtualMonitor.Stop();
@@ -442,7 +500,7 @@ public sealed class MainForm : Form
         header.Controls.Add(new Label
         {
             AutoSize = true,
-            Text = $"Màn hình ảo, truyền hình ảnh qua mạng LAN  |  v{hostVersion}",
+            Text = $"Màn hình ảo, truyền hình ảnh qua LAN/Tailscale  |  v{hostVersion}",
             Font = new Font("Segoe UI", 9),
             ForeColor = AccentOverlayColor,
             Location = new Point(28, 59)
@@ -548,7 +606,7 @@ public sealed class MainForm : Form
             ? string.Join("  |  ", addresses)
             : "Chưa tìm thấy địa chỉ IPv4";
         _statusLabel.Text = addresses.Length > 0
-            ? "SẴN SÀNG TRÊN MẠNG LAN"
+            ? "SẴN SÀNG TRÊN LAN / TAILSCALE"
             : "CHƯA CÓ KẾT NỐI MẠNG";
         if (_statusLabel.Parent is { } parent)
         {

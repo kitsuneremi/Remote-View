@@ -21,6 +21,19 @@ class HostDiscoveryReceiverTest {
     }
 
     @Test
+    fun acceptsDiscoveryFromTailscaleAddress() {
+        val packet = "RVDISCOVERY|DESKTOP-PC|5002".toByteArray()
+        val host = HostDiscoveryReceiver.parsePacket(
+            packet,
+            0,
+            packet.size,
+            "100.124.200.25"
+        )
+
+        assertEquals("100.124.200.25", host?.address)
+    }
+
+    @Test
     fun rejectsInvalidDiscoveryPacket() {
         val packet = "RVDISCOVERY|DESKTOP-PC|bad".toByteArray()
         assertNull(HostDiscoveryReceiver.parsePacket(packet, 0, packet.size, "192.168.1.10"))
