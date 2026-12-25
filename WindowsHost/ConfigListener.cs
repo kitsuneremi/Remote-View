@@ -13,6 +13,7 @@ public sealed class ConfigListener : IDisposable
     private readonly Action _onDisconnect;
     private readonly Action<IPAddress, bool> _onConnectionChanged;
     private readonly Action<int, int> _onStreamSettings;
+    private readonly Action<IPAddress, string> _onRemoteInput;
     private readonly UdpClient _socket = new(AddressFamily.InterNetwork);
     private readonly Dictionary<IPAddress, long> _connectedClients = new();
     private readonly Dictionary<IPAddress, string> _lastConfigRequestIds = new();
@@ -25,12 +26,14 @@ public sealed class ConfigListener : IDisposable
         Action<int, int, int> onConfig,
         Action onDisconnect,
         Action<IPAddress, bool> onConnectionChanged,
-        Action<int, int> onStreamSettings)
+        Action<int, int> onStreamSettings,
+        Action<IPAddress, string> onRemoteInput)
     {
         _onConfig = onConfig;
         _onDisconnect = onDisconnect;
         _onConnectionChanged = onConnectionChanged;
         _onStreamSettings = onStreamSettings;
+        _onRemoteInput = onRemoteInput;
     }
 
     public void Start()
@@ -105,12 +108,47 @@ public sealed class ConfigListener : IDisposable
                     continue;
                 }
 
+                if (parts.Length == 2 &&
+                    parts[0] == "RVPING" &&
+                    Guid.TryParseExact(parts[1], "N", out _) &&
+                    result.RemoteEndPoint is IPEndPoint pingEndpoint)
+                {
+                    bool connected;
+                    lock (_connectedClientsLock)
+                    {
+                        connected = _connectedClients.ContainsKey(pingEndpoint.Address);
+                    }
+                    if (connected)
+                    {
+                        var response = Encoding.UTF8.GetBytes($"RVPONG|{parts[1]}");
+                        await _socket.SendAsync(
+                            response,
+                            pingEndpoint,
+                            cancellationToken);
+                    }
+                    continue;
+                }
+
+                if (parts.Length >= 2 &&
+                    parts[0] == "RVINPUT" &&
+                    result.RemoteEndPoint is IPEndPoint inputEndpoint)
+                {
+                    lock (_connectedClientsLock)
+                    {
+                        if (_connectedClients.ContainsKey(inputEndpoint.Address))
+                        {
+                            _onRemoteInput(inputEndpoint.Address, message);
+                        }
+                    }
+                    continue;
+                }
+
                 if (parts.Length == 3 &&
                     parts[0] == "RVSTREAM" &&
                     int.TryParse(parts[1], out var quality) &&
                     int.TryParse(parts[2], out var bandwidthLimitMbps) &&
                     quality is >= 0 and <= 100 &&
-                    bandwidthLimitMbps is 0 or 5 or 15)
+                    bandwidthLimitMbps is >= 0 and <= 50)
                 {
                     _onStreamSettings(quality, bandwidthLimitMbps);
                     continue;

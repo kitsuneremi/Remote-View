@@ -13,16 +13,23 @@ namespace RemoteView.Host;
 public sealed class ScreenStreamer : IDisposable
 {
     private const int StreamPort = 5003;
-    internal const int TargetStreamFps = 60;
+    internal const int MinimumStreamFps = 30;
+    internal const int MaximumStreamFps = 90;
+    internal const int DefaultStreamFps = 60;
     private const int MinimumEncodedDimension = 320;
-    private const int MaximumEncodedDimension = 1920;
+    private const int MaximumEncodedDimension = 2560;
     private const int MinimumJpegQuality = 20;
     private readonly TcpListener _listener = new(IPAddress.Any, StreamPort);
     private readonly Action<string> _onStatus;
     private CancellationTokenSource? _cancellation;
     private Task? _task;
+    private readonly object _activeClientLock = new();
+    private TcpClient? _activeClient;
+    private IPAddress? _activeClientAddress;
+    private CancellationTokenSource? _activeClientCancellation;
+    private int _targetStreamFps = DefaultStreamFps;
     private int _quality = 65;
-    private int _bandwidthLimitMbps;
+    private int _bandwidthLimitMbps = 15;
     private int _missingDisplayReported;
     private int _captureErrorReported;
     private Rectangle? _captureBounds;
@@ -52,7 +59,7 @@ public sealed class ScreenStreamer : IDisposable
     public void Configure()
     {
         Volatile.Write(ref _quality, 65);
-        Volatile.Write(ref _bandwidthLimitMbps, 0);
+        Volatile.Write(ref _bandwidthLimitMbps, 15);
     }
 
     public void ConfigureStream(int quality, int bandwidthLimitMbps)
@@ -60,16 +67,49 @@ public sealed class ScreenStreamer : IDisposable
         Volatile.Write(ref _quality, Math.Clamp(quality, 0, 100));
         Volatile.Write(
             ref _bandwidthLimitMbps,
-            bandwidthLimitMbps is 5 or 15 ? bandwidthLimitMbps : 0);
+            Math.Clamp(bandwidthLimitMbps, 0, 50));
+    }
+
+    public void ConfigureTargetFps(int fps)
+    {
+        Volatile.Write(
+            ref _targetStreamFps,
+            Math.Clamp(fps, MinimumStreamFps, MaximumStreamFps));
+    }
+
+    private int GetTargetStreamFps()
+    {
+        return Volatile.Read(ref _targetStreamFps);
     }
 
     public void Stop()
     {
         _cancellation?.Cancel();
+        lock (_activeClientLock)
+        {
+            _activeClientCancellation?.Cancel();
+            _activeClient?.Dispose();
+        }
         _listener.Stop();
         _task?.Wait(1_000);
         _task = null;
         _cancellation = null;
+    }
+
+    public void DisconnectClient(IPAddress address)
+    {
+        lock (_activeClientLock)
+        {
+            if (_activeClientAddress is null ||
+                !_activeClientAddress.Equals(address))
+            {
+                return;
+            }
+
+            _activeClientCancellation?.Cancel();
+            _activeClient?.Dispose();
+        }
+        _onStatus($"Đã đóng stream TCP của Android {address} sau khi ngắt kết nối.");
     }
 
     private async Task AcceptLoopAsync(CancellationToken cancellationToken)
@@ -275,13 +315,29 @@ public sealed class ScreenStreamer : IDisposable
         Task<(CapturedFrame? Frame, double CaptureMilliseconds)>? captureTask = null;
         FfmpegNvencEncoder? h264Encoder = null;
         Task? h264OutputTask = null;
+        Task? clientDisconnectTask = null;
+        using var sessionCancellation =
+            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var sessionToken = sessionCancellation.Token;
+        var remoteAddress = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+        lock (_activeClientLock)
+        {
+            _activeClient = client;
+            _activeClientAddress = remoteAddress;
+            _activeClientCancellation = sessionCancellation;
+        }
+
         try
         {
             using var stream = client.GetStream();
             client.NoDelay = true;
             client.SendBufferSize = 65_536;
             var clientSupportsH264 =
-                await ReadH264HandshakeAsync(stream, cancellationToken);
+                await ReadH264HandshakeAsync(stream, sessionToken);
+            clientDisconnectTask = MonitorClientDisconnectAsync(
+                stream,
+                sessionCancellation);
+            await SendEmptyFrameAsync(stream, sessionToken);
             var ffmpegPath = clientSupportsH264
                 ? FfmpegNvencEncoder.FindAvailableExecutable()
                 : null;
@@ -300,24 +356,27 @@ public sealed class ScreenStreamer : IDisposable
                 try
                 {
                     var virtualBounds = await WaitForVirtualDisplayBoundsAsync(
-                        cancellationToken);
+                        sessionToken);
                     if (virtualBounds is { } bounds)
                     {
-                        var outputIndex =
-                            FfmpegNvencEncoder.FindDesktopDuplicationOutputIndex(
+                        var targetFrameRate = GetTargetStreamFps();
+                        var duplicationTarget =
+                            FfmpegNvencEncoder.FindDesktopDuplicationTarget(
                                 ffmpegPath!,
-                                bounds.Size);
-                        if (outputIndex is { } index)
+                                bounds.Size,
+                                targetFrameRate);
+                        if (duplicationTarget is { } target)
                         {
                             _onStatus(
-                                $"Đang dùng DXGI Desktop Duplication output {index} " +
-                                "và NVIDIA NVENC.");
+                                $"Đang dùng DXGI Desktop Duplication output " +
+                                $"{target.OutputIndex} ở {target.FrameRate} FPS và NVIDIA NVENC.");
                             await StreamDesktopDuplicationAsync(
                                 stream,
                                 ffmpegPath!,
-                                index,
+                                target.OutputIndex,
+                                target.FrameRate,
                                 bounds.Size,
-                                cancellationToken);
+                                sessionToken);
                             return;
                         }
                     }
@@ -336,14 +395,15 @@ public sealed class ScreenStreamer : IDisposable
 
             var performance = new StreamPerformanceWindow(useH264);
             var nextBufferIndex = 0;
-            captureTask = CreateCaptureTask(nextBufferIndex, useH264);
+            captureTask = CreateCaptureTask(nextBufferIndex);
             var activeQuality = -1;
             var activeBandwidthLimit = -1;
+            var activeFrameRate = -1;
             var activeFrameSize = Size.Empty;
             var lastEncoderConfigurationAt = 0L;
             ConcurrentQueue<(double CaptureMilliseconds, long SubmittedAt)>?
                 encoderCaptureTimes = null;
-            while (!cancellationToken.IsCancellationRequested)
+            while (!sessionToken.IsCancellationRequested)
             {
                 if (h264OutputTask is { IsCompleted: true })
                 {
@@ -351,23 +411,22 @@ public sealed class ScreenStreamer : IDisposable
                 }
 
                 var frameStart = Stopwatch.GetTimestamp();
+                var targetFrameRate = GetTargetStreamFps();
                 var (capturedFrame, captureMilliseconds) = await captureTask;
                 if (capturedFrame is null)
                 {
                     if (h264Encoder is null)
                     {
-                        var keepAlive = new byte[sizeof(int)];
-                        BinaryPrimitives.WriteInt32BigEndian(keepAlive, 0);
-                        await stream.WriteAsync(keepAlive, cancellationToken);
+                        await SendEmptyFrameAsync(stream, sessionToken);
                     }
-                    await Task.Delay(500, cancellationToken);
+                    await Task.Delay(500, sessionToken);
                     nextBufferIndex = 0;
-                    captureTask = CreateCaptureTask(nextBufferIndex, useH264);
+                    captureTask = CreateCaptureTask(nextBufferIndex);
                     continue;
                 }
 
                 nextBufferIndex = 1 - capturedFrame.BufferIndex;
-                captureTask = CreateCaptureTask(nextBufferIndex, useH264);
+                captureTask = CreateCaptureTask(nextBufferIndex);
 
                 if (useH264)
                 {
@@ -377,7 +436,8 @@ public sealed class ScreenStreamer : IDisposable
                     var sizeChanged = frameSize != activeFrameSize;
                     var settingsChanged =
                         quality != activeQuality ||
-                        bandwidthLimit != activeBandwidthLimit;
+                        bandwidthLimit != activeBandwidthLimit ||
+                        targetFrameRate != activeFrameRate;
                     var settingsDebounced =
                         lastEncoderConfigurationAt == 0 ||
                         Stopwatch.GetElapsedTime(lastEncoderConfigurationAt)
@@ -403,7 +463,8 @@ public sealed class ScreenStreamer : IDisposable
                                 ffmpegPath!,
                                 capturedFrame.Buffer.Bitmap.Size,
                                 quality,
-                                bandwidthLimit);
+                                bandwidthLimit,
+                                targetFrameRate);
                         }
                         catch (Exception ex) when (
                             ex is InvalidOperationException or Win32Exception or IOException)
@@ -425,6 +486,7 @@ public sealed class ScreenStreamer : IDisposable
                         {
                             activeQuality = quality;
                             activeBandwidthLimit = bandwidthLimit;
+                            activeFrameRate = targetFrameRate;
                             activeFrameSize = frameSize;
                             lastEncoderConfigurationAt = Stopwatch.GetTimestamp();
                             encoderCaptureTimes =
@@ -437,7 +499,7 @@ public sealed class ScreenStreamer : IDisposable
                             BinaryPrimitives.WriteInt32BigEndian(
                                 streamHeader.AsSpan(2 * sizeof(int)),
                                 frameSize.Height);
-                            await stream.WriteAsync(streamHeader, cancellationToken);
+                            await stream.WriteAsync(streamHeader, sessionToken);
                             var encoderPerformance = new StreamPerformanceWindow(true);
                             performance = encoderPerformance;
                             var captureTimes = encoderCaptureTimes;
@@ -459,8 +521,8 @@ public sealed class ScreenStreamer : IDisposable
                                     BinaryPrimitives.WriteInt32BigEndian(
                                         frameHeader,
                                         accessUnit.Length);
-                                    await stream.WriteAsync(frameHeader, cancellationToken);
-                                    await stream.WriteAsync(accessUnit, cancellationToken);
+                                    await stream.WriteAsync(frameHeader, sessionToken);
+                                    await stream.WriteAsync(accessUnit, sessionToken);
                                     var sendMilliseconds =
                                         Stopwatch.GetElapsedTime(sendStart).TotalMilliseconds;
                                     encoderPerformance.Record(
@@ -474,7 +536,7 @@ public sealed class ScreenStreamer : IDisposable
                                         _onStatus(report);
                                     }
                                 },
-                                cancellationToken);
+                                sessionToken);
                         }
                     }
 
@@ -487,7 +549,7 @@ public sealed class ScreenStreamer : IDisposable
                         {
                             await h264Encoder.WriteFrameAsync(
                                 capturedFrame.Buffer.Bitmap,
-                                cancellationToken);
+                                sessionToken);
                         }
                         finally
                         {
@@ -506,7 +568,7 @@ public sealed class ScreenStreamer : IDisposable
                         var sendMilliseconds = await SendJpegFrameAsync(
                             stream,
                             encodedFrame,
-                            cancellationToken);
+                            sessionToken);
                         performance.Record(
                             captureMilliseconds,
                             encodedFrame.EncodeMilliseconds,
@@ -521,7 +583,7 @@ public sealed class ScreenStreamer : IDisposable
                     var sendMilliseconds = await SendJpegFrameAsync(
                         stream,
                         encodedFrame,
-                        cancellationToken);
+                        sessionToken);
                     performance.Record(
                         captureMilliseconds,
                         encodedFrame.EncodeMilliseconds,
@@ -535,10 +597,11 @@ public sealed class ScreenStreamer : IDisposable
                 }
 
                 var elapsed = Stopwatch.GetElapsedTime(frameStart);
-                var remaining = 1_000d / TargetStreamFps - elapsed.TotalMilliseconds;
+                var remaining =
+                    1_000d / targetFrameRate - elapsed.TotalMilliseconds;
                 if (remaining > 0)
                 {
-                    await Task.Delay(TimeSpan.FromMilliseconds(remaining), cancellationToken);
+                    await Task.Delay(TimeSpan.FromMilliseconds(remaining), sessionToken);
                 }
             }
         }
@@ -561,6 +624,12 @@ public sealed class ScreenStreamer : IDisposable
         }
         finally
         {
+            sessionCancellation.Cancel();
+            if (clientDisconnectTask is not null)
+            {
+                await clientDisconnectTask;
+            }
+
             if (captureTask is not null)
             {
                 var (pendingFrame, _) = await captureTask;
@@ -584,6 +653,53 @@ public sealed class ScreenStreamer : IDisposable
                 {
                 }
             }
+
+            lock (_activeClientLock)
+            {
+                if (ReferenceEquals(_activeClient, client))
+                {
+                    _activeClient = null;
+                    _activeClientAddress = null;
+                    _activeClientCancellation = null;
+                }
+            }
+        }
+    }
+
+    private static async Task MonitorClientDisconnectAsync(
+        NetworkStream stream,
+        CancellationTokenSource sessionCancellation)
+    {
+        var buffer = new byte[1];
+        try
+        {
+            while (!sessionCancellation.IsCancellationRequested)
+            {
+                var bytesRead = await stream.ReadAsync(
+                    buffer,
+                    sessionCancellation.Token);
+                if (bytesRead == 0)
+                {
+                    sessionCancellation.Cancel();
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (
+            sessionCancellation.IsCancellationRequested)
+        {
+        }
+        catch (IOException)
+        {
+            sessionCancellation.Cancel();
+        }
+        catch (SocketException)
+        {
+            sessionCancellation.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            sessionCancellation.Cancel();
         }
     }
 
@@ -608,6 +724,7 @@ public sealed class ScreenStreamer : IDisposable
         NetworkStream stream,
         string ffmpegPath,
         int outputIndex,
+        int captureFrameRate,
         Size frameSize,
         CancellationToken cancellationToken)
     {
@@ -618,6 +735,7 @@ public sealed class ScreenStreamer : IDisposable
             directCapture: true);
         var activeQuality = -1;
         var activeBandwidthLimit = -1;
+        var activeFrameRate = -1;
         var lastEncoderConfigurationAt = 0L;
 
         try
@@ -628,13 +746,19 @@ public sealed class ScreenStreamer : IDisposable
                 {
                     activeQuality = Volatile.Read(ref _quality);
                     activeBandwidthLimit = Volatile.Read(ref _bandwidthLimitMbps);
+                    activeFrameRate = GetTargetStreamFps();
                     lastEncoderConfigurationAt = Stopwatch.GetTimestamp();
+                    var encodedFrameSize = GetConfiguredEncodedSize(
+                        frameSize,
+                        activeQuality);
                     encoder = FfmpegNvencEncoder.StartDesktopDuplication(
                         ffmpegPath,
                         outputIndex,
                         frameSize,
+                        encodedFrameSize,
                         activeQuality,
-                        activeBandwidthLimit);
+                        activeBandwidthLimit,
+                        captureFrameRate);
 
                     var firstAccessUnit = new TaskCompletionSource<byte[]>(
                         TaskCreationOptions.RunContinuationsAsynchronously);
@@ -677,7 +801,10 @@ public sealed class ScreenStreamer : IDisposable
                             "DXGI không phát được frame đầu trong 3 giây.");
                     }
 
-                    await SendH264StreamHeaderAsync(stream, frameSize, cancellationToken);
+                    await SendH264StreamHeaderAsync(
+                        stream,
+                        encodedFrameSize,
+                        cancellationToken);
                     try
                     {
                         await SendH264AccessUnitAsync(
@@ -704,9 +831,11 @@ public sealed class ScreenStreamer : IDisposable
 
                 var quality = Volatile.Read(ref _quality);
                 var bandwidthLimit = Volatile.Read(ref _bandwidthLimitMbps);
+                var targetFrameRate = GetTargetStreamFps();
                 var settingsChanged =
                     quality != activeQuality ||
-                    bandwidthLimit != activeBandwidthLimit;
+                    bandwidthLimit != activeBandwidthLimit ||
+                    targetFrameRate != activeFrameRate;
                 var settingsDebounced =
                     Stopwatch.GetElapsedTime(lastEncoderConfigurationAt)
                         .TotalMilliseconds >= 500;
@@ -798,6 +927,7 @@ public sealed class ScreenStreamer : IDisposable
     {
         if (encodedFrame.Length == 0)
         {
+            await SendEmptyFrameAsync(stream, cancellationToken);
             return 0;
         }
 
@@ -809,6 +939,14 @@ public sealed class ScreenStreamer : IDisposable
             encodedFrame.Data.AsMemory(0, encodedFrame.Length),
             cancellationToken);
         return Stopwatch.GetElapsedTime(sendStart).TotalMilliseconds;
+    }
+
+    private static async Task SendEmptyFrameAsync(
+        NetworkStream stream,
+        CancellationToken cancellationToken)
+    {
+        var keepAlive = new byte[sizeof(int)];
+        await stream.WriteAsync(keepAlive, cancellationToken);
     }
 
     private static async Task<bool> ReadH264HandshakeAsync(
@@ -831,19 +969,17 @@ public sealed class ScreenStreamer : IDisposable
     }
 
     private Task<(CapturedFrame? Frame, double CaptureMilliseconds)> CreateCaptureTask(
-        int bufferIndex,
-        bool fullResolution)
+        int bufferIndex)
     {
         return Task.Run(() =>
         {
-            var frame = CaptureFrame(bufferIndex, fullResolution, out var captureMilliseconds);
+            var frame = CaptureFrame(bufferIndex, out var captureMilliseconds);
             return (frame, captureMilliseconds);
         });
     }
 
     private CapturedFrame? CaptureFrame(
         int bufferIndex,
-        bool fullResolution,
         out double captureMilliseconds)
     {
         captureMilliseconds = 0;
@@ -862,21 +998,10 @@ public sealed class ScreenStreamer : IDisposable
         try
         {
             var qualitySetting = Volatile.Read(ref _quality);
-            var maxDimension = fullResolution
-                ? Math.Max(bounds.Value.Width, bounds.Value.Height)
-                : MinimumEncodedDimension +
-                (MaximumEncodedDimension - MinimumEncodedDimension) * qualitySetting / 100;
             var bandwidthLimit = Volatile.Read(ref _bandwidthLimitMbps);
-            if (!fullResolution && bandwidthLimit == 5)
-            {
-                maxDimension = Math.Min(maxDimension, 800);
-            }
-            else if (!fullResolution && bandwidthLimit == 15)
-            {
-                maxDimension = Math.Min(maxDimension, 1600);
-            }
-
-            var encodedSize = GetEncodedSize(bounds.Value.Size, maxDimension);
+            var encodedSize = GetConfiguredEncodedSize(
+                bounds.Value.Size,
+                qualitySetting);
             if (_captureBuffers is null ||
                 _captureBounds != bounds ||
                 _captureSize != encodedSize)
@@ -940,18 +1065,19 @@ public sealed class ScreenStreamer : IDisposable
         try
         {
             var jpegQuality = 35L + (55L * frame.QualitySetting / 100);
-            if (frame.BandwidthLimitMbps == 5)
+            if (frame.BandwidthLimitMbps > 0)
             {
-                jpegQuality = Math.Min(jpegQuality, 55);
-            }
-            else if (frame.BandwidthLimitMbps == 15)
-            {
-                jpegQuality = Math.Min(jpegQuality, 70);
+                var bandwidthQuality = (long)Math.Clamp(
+                    47d + frame.BandwidthLimitMbps * 1.5d,
+                    MinimumJpegQuality,
+                    90d);
+                jpegQuality = Math.Min(jpegQuality, bandwidthQuality);
             }
 
             var maxFrameBytes = frame.BandwidthLimitMbps == 0
                 ? int.MaxValue
-                : (int)(frame.BandwidthLimitMbps * 1_000_000d / 8 / TargetStreamFps * 0.95);
+                : (int)(frame.BandwidthLimitMbps * 1_000_000d / 8 /
+                    GetTargetStreamFps() * 0.95);
             var maxDimension = Math.Max(
                 frame.Buffer.Bitmap.Width,
                 frame.Buffer.Bitmap.Height);
@@ -1158,7 +1284,7 @@ public sealed class ScreenStreamer : IDisposable
         return _cachedBounds;
     }
 
-    private static Rectangle? FindVirtualDisplayBoundsNow()
+    internal static Rectangle? FindVirtualDisplayBoundsNow()
     {
         var deviceName = FindVirtualDisplayDeviceName();
         if (deviceName is null)
@@ -1198,9 +1324,20 @@ public sealed class ScreenStreamer : IDisposable
     {
         var scale = Math.Min(1d, (double)maxDimension /
             Math.Max(captureSize.Width, captureSize.Height));
+        var width = Math.Max(2, (int)Math.Round(captureSize.Width * scale)) & ~1;
+        var height = Math.Max(2, (int)Math.Round(captureSize.Height * scale)) & ~1;
         return new Size(
-            Math.Max(1, (int)Math.Round(captureSize.Width * scale)),
-            Math.Max(1, (int)Math.Round(captureSize.Height * scale)));
+            width,
+            height);
+    }
+
+    private static Size GetConfiguredEncodedSize(
+        Size captureSize,
+        int quality)
+    {
+        var maxDimension = MinimumEncodedDimension +
+            (MaximumEncodedDimension - MinimumEncodedDimension) * quality / 100;
+        return GetEncodedSize(captureSize, maxDimension);
     }
 
     private sealed class CaptureBuffer : IDisposable

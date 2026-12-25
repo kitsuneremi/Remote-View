@@ -3,7 +3,7 @@
 
 [Setup]
 AppName=RemoteView
-AppVersion=1.2.0
+AppVersion=1.3.0
 AppPublisher=RemoteView
 DefaultDirName={autopf}\RemoteView
 DefaultGroupName=RemoteView
@@ -36,9 +36,46 @@ Name: "{autodesktop}\RemoteView"; Filename: "{app}\RemoteView.Host.exe"; Tasks: 
 Name: "desktopicon"; Description: "Tạo shortcut trên Desktop"; Flags: unchecked
 
 [Run]
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""RemoteView Stream"" dir=in action=allow protocol=TCP localport=5003 profile=any"; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""RemoteView Stream"" dir=in action=allow protocol=TCP localport=5003 remoteip=localsubnet,100.64.0.0/10 profile=any"; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""RemoteView Audio"" dir=in action=allow protocol=TCP localport=5004 remoteip=localsubnet,100.64.0.0/10 profile=any"; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""RemoteView Control"" dir=in action=allow protocol=UDP localport=5002 remoteip=localsubnet,100.64.0.0/10 profile=any"; Flags: runhidden waituntilterminated
 Filename: "{app}\RemoteView.Host.exe"; Description: "Chạy RemoteView"; Flags: nowait
 
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Uninstall-Driver.ps1"""; Flags: runhidden waituntilterminated; RunOnceId: "UninstallRemoteViewDriver"
+
+[Code]
+procedure RemoveFirewallRule(const RuleName: String);
+var
+  ResultCode: Integer;
+begin
+  if not Exec(
+    ExpandConstant('{sys}\netsh.exe'),
+    'advfirewall firewall delete rule name="' + RuleName + '"',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode) then
+    RaiseException('Unable to run netsh.exe to update RemoteView firewall rules.');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    RemoveFirewallRule('RemoteView Stream');
+    RemoveFirewallRule('RemoteView Audio');
+    RemoveFirewallRule('RemoteView Control');
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    RemoveFirewallRule('RemoteView Stream');
+    RemoveFirewallRule('RemoteView Audio');
+    RemoveFirewallRule('RemoteView Control');
+  end;
+end;
 

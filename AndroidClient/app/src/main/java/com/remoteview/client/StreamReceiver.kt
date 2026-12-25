@@ -33,16 +33,25 @@ import java.util.concurrent.atomic.AtomicReference
 
 class StreamReceiver(
     context: Context,
-    private val performanceLogFile: File
+    private val performanceLogFile: File,
+    private val frameRate: Int
 ) {
     private val appContext = context.applicationContext
     @Volatile
     private var socket: Socket? = null
+    private val audioReceiverLock = Any()
+    @Volatile
+    private var audioReceiver: AudioReceiver? = null
+    @Volatile
+    private var audioEnabled = true
+    private var audioReceiverFactory: (() -> AudioReceiver)? = null
     @Volatile
     private var stopping = false
     private val decoder = Executors.newSingleThreadExecutor()
     private val performanceLogWriter = Executors.newSingleThreadExecutor()
     private val heartbeatScheduler: ScheduledExecutorService =
+        Executors.newSingleThreadScheduledExecutor()
+    private val latencyScheduler: ScheduledExecutorService =
         Executors.newSingleThreadScheduledExecutor()
     private val pendingFrame = AtomicReference<ByteArray?>()
     private val decoderRunning = AtomicBoolean()
@@ -90,10 +99,18 @@ class StreamReceiver(
         onVideoFrameRendered: () -> Unit,
         onVideoModeChanged: (Boolean) -> Unit,
         onBytesReceived: (Int) -> Unit,
+        onLatencyUpdated: (Long?) -> Unit,
+        onPacketLossUpdated: (PacketLossSnapshot) -> Unit,
+        onAudioBufferStatsUpdated: (AudioBufferStats) -> Unit,
         onError: (Exception) -> Unit
     ) {
         if (stopping) {
             return
+        }
+        synchronized(audioReceiverLock) {
+            audioReceiverFactory = {
+                AudioReceiver(host, onAudioBufferStatsUpdated).also { it.start() }
+            }
         }
         val currentSocket = Socket()
         socket = currentSocket
@@ -104,10 +121,13 @@ class StreamReceiver(
             if (stopping) {
                 return
             }
-            currentSocket.connect(InetSocketAddress(host.address, 5003), 5_000)
-            currentSocket.soTimeout = 10_000
+            currentSocket.connect(InetSocketAddress(HostAddress.resolveIpv4(host.address), 5003), 5_000)
+            currentSocket.soTimeout = STREAM_READ_TIMEOUT_MS
             currentSocket.tcpNoDelay = true
             currentSocket.receiveBufferSize = 131_072
+            synchronized(audioReceiverLock) {
+                startAudioReceiverIfEnabled()
+            }
             val initialVideoSurface = awaitVideoSurface(
                 videoSurfaceProvider,
                 VIDEO_SURFACE_WAIT_TIMEOUT_MS
@@ -127,6 +147,25 @@ class StreamReceiver(
                 },
                 0,
                 HEARTBEAT_INTERVAL_SECONDS,
+                TimeUnit.SECONDS
+            )
+            val packetLossTracker = PacketLossTracker()
+            latencyScheduler.scheduleAtFixedRate(
+                {
+                    val latency = try {
+                        ConnectionRequester.measureLatency(host)
+                    } catch (ex: Exception) {
+                        Log.w(LOG_TAG, "Không đo được RTT tới Host", ex)
+                        null
+                    }
+                    val packetLoss = packetLossTracker.record(latency != null)
+                    if (!stopping) {
+                        onLatencyUpdated(latency)
+                        onPacketLossUpdated(packetLoss)
+                    }
+                },
+                0,
+                LATENCY_PROBE_INTERVAL_SECONDS,
                 TimeUnit.SECONDS
             )
             val input = DataInputStream(currentSocket.getInputStream())
@@ -169,6 +208,7 @@ class StreamReceiver(
                         ),
                         videoWidth,
                         videoHeight,
+                        frameRate,
                         frame
                     ).also { videoDecoder = it }
                     decoder.decode(frame, onVideoFrameRendered)
@@ -193,6 +233,11 @@ class StreamReceiver(
                 onError(ex)
             }
         } finally {
+            synchronized(audioReceiverLock) {
+                audioReceiver?.stop()
+                audioReceiver = null
+                audioReceiverFactory = null
+            }
             videoDecoder?.close()
             if (videoWidth > 0) {
                 onVideoModeChanged(false)
@@ -205,11 +250,35 @@ class StreamReceiver(
     fun stop() {
         stopping = true
         socket?.close()
+        synchronized(audioReceiverLock) {
+            audioReceiver?.stop()
+            audioReceiver = null
+            audioReceiverFactory = null
+        }
         pendingFrame.set(null)
         decoder.shutdownNow()
         heartbeatScheduler.shutdownNow()
+        latencyScheduler.shutdownNow()
         logPerformance(force = true)?.let(::writePerformanceLog)
         performanceLogWriter.shutdown()
+    }
+
+    fun setAudioEnabled(enabled: Boolean) {
+        synchronized(audioReceiverLock) {
+            audioEnabled = enabled
+            if (enabled) {
+                startAudioReceiverIfEnabled()
+            } else {
+                audioReceiver?.stop()
+                audioReceiver = null
+            }
+        }
+    }
+
+    private fun startAudioReceiverIfEnabled() {
+        if (audioEnabled && !stopping && audioReceiver == null) {
+            audioReceiver = audioReceiverFactory?.invoke()
+        }
     }
 
     private fun scheduleDecode(
@@ -488,6 +557,7 @@ class StreamReceiver(
                 surface: Surface,
                 width: Int,
                 height: Int,
+                frameRate: Int,
                 firstAccessUnit: ByteArray
             ): H264SurfaceDecoder {
                 val (sequenceParameterSet, pictureParameterSet) =
@@ -502,7 +572,7 @@ class StreamReceiver(
                 ).apply {
                     setByteBuffer("csd-0", ByteBuffer.wrap(sequenceParameterSet))
                     setByteBuffer("csd-1", ByteBuffer.wrap(pictureParameterSet))
-                    setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
@@ -516,7 +586,7 @@ class StreamReceiver(
                     codec.release()
                     throw ex
                 }
-                return H264SurfaceDecoder(codec, FRAME_RATE)
+                return H264SurfaceDecoder(codec, frameRate)
             }
         }
     }
@@ -525,7 +595,8 @@ class StreamReceiver(
         const val LOG_TAG = "RemoteView.Stream"
         val H264_HANDSHAKE = byteArrayOf(0x48)
         const val H264_STREAM_HEADER = -1
-        const val FRAME_RATE = 60
+        const val STREAM_READ_TIMEOUT_MS = 120_000
+        const val LATENCY_PROBE_INTERVAL_SECONDS = 1L
         const val VIDEO_SURFACE_WAIT_TIMEOUT_MS = 5_000L
         const val VIDEO_SURFACE_POLL_INTERVAL_MS = 50L
         const val PERFORMANCE_LOG_INTERVAL_NANOS = 5_000_000_000L

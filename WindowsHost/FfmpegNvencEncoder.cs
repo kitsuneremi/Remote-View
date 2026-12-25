@@ -21,7 +21,9 @@ internal sealed class FfmpegNvencEncoder : IDisposable
         Size frameSize,
         int quality,
         int bandwidthLimitMbps,
-        int? desktopDuplicationOutputIndex = null)
+        int frameRate,
+        int? desktopDuplicationOutputIndex = null,
+        Size? desktopDuplicationSourceSize = null)
     {
         _frameBuffer = desktopDuplicationOutputIndex is null
             ? new byte[checked(frameSize.Width * frameSize.Height * 4)]
@@ -46,7 +48,7 @@ internal sealed class FfmpegNvencEncoder : IDisposable
             AddArgument(
                 startInfo,
                 $"ddagrab=output_idx={outputIndex}:" +
-                $"framerate={ScreenStreamer.TargetStreamFps}:" +
+                $"framerate={frameRate}:" +
                 "draw_mouse=1:output_fmt=bgra:dup_frames=1");
         }
         else
@@ -58,7 +60,7 @@ internal sealed class FfmpegNvencEncoder : IDisposable
             AddArgument(startInfo, "-video_size");
             AddArgument(startInfo, $"{frameSize.Width}x{frameSize.Height}");
             AddArgument(startInfo, "-framerate");
-            AddArgument(startInfo, ScreenStreamer.TargetStreamFps.ToString(
+            AddArgument(startInfo, frameRate.ToString(
                 System.Globalization.CultureInfo.InvariantCulture));
             AddArgument(startInfo, "-i");
             AddArgument(startInfo, "pipe:0");
@@ -66,10 +68,16 @@ internal sealed class FfmpegNvencEncoder : IDisposable
         AddArgument(startInfo, "-an");
         if (desktopDuplicationOutputIndex is not null)
         {
-            AddArgument(startInfo, "-vf");
-            AddArgument(
-                startInfo,
-                $"setpts=N/({ScreenStreamer.TargetStreamFps}*TB)");
+            if (desktopDuplicationSourceSize is { } sourceSize &&
+                sourceSize != frameSize)
+            {
+                AddArgument(startInfo, "-vf");
+                AddArgument(
+                    startInfo,
+                    "hwdownload,format=bgra," +
+                    $"scale={frameSize.Width}:{frameSize.Height}:flags=fast_bilinear," +
+                    "format=nv12");
+            }
         }
         AddArgument(startInfo, "-c:v");
         AddArgument(startInfo, "h264_nvenc");
@@ -84,7 +92,7 @@ internal sealed class FfmpegNvencEncoder : IDisposable
         AddArgument(startInfo, "-surfaces");
         AddArgument(startInfo, "1");
         AddArgument(startInfo, "-g");
-        AddArgument(startInfo, ScreenStreamer.TargetStreamFps.ToString(
+        AddArgument(startInfo, frameRate.ToString(
             System.Globalization.CultureInfo.InvariantCulture));
         AddArgument(startInfo, "-bf");
         AddArgument(startInfo, "0");
@@ -114,7 +122,10 @@ internal sealed class FfmpegNvencEncoder : IDisposable
             AddArgument(startInfo, "-maxrate");
             AddArgument(startInfo, $"{bandwidthLimitMbps}M");
             AddArgument(startInfo, "-bufsize");
-            AddArgument(startInfo, $"{bandwidthLimitMbps * 2}M");
+            var bufferSizeMbps = Math.Max(0.5d, bandwidthLimitMbps / 2d);
+            AddArgument(
+                startInfo,
+                $"{bufferSizeMbps.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)}M");
         }
 
         AddArgument(startInfo, "-flush_packets");
@@ -174,93 +185,114 @@ internal sealed class FfmpegNvencEncoder : IDisposable
         string executable,
         Size frameSize,
         int quality,
-        int bandwidthLimitMbps)
-    {
-        return new FfmpegNvencEncoder(
-            executable,
-            frameSize,
-            quality,
-            bandwidthLimitMbps);
-    }
-
-    public static FfmpegNvencEncoder StartDesktopDuplication(
-        string executable,
-        int outputIndex,
-        Size frameSize,
-        int quality,
-        int bandwidthLimitMbps)
+        int bandwidthLimitMbps,
+        int frameRate)
     {
         return new FfmpegNvencEncoder(
             executable,
             frameSize,
             quality,
             bandwidthLimitMbps,
-            outputIndex);
+            frameRate);
     }
 
-    public static int? FindDesktopDuplicationOutputIndex(
+    public static FfmpegNvencEncoder StartDesktopDuplication(
         string executable,
-        Size expectedSize)
+        int outputIndex,
+        Size sourceFrameSize,
+        Size encodedFrameSize,
+        int quality,
+        int bandwidthLimitMbps,
+        int frameRate)
+    {
+        return new FfmpegNvencEncoder(
+            executable,
+            encodedFrameSize,
+            quality,
+            bandwidthLimitMbps,
+            frameRate,
+            outputIndex,
+            sourceFrameSize);
+    }
+
+    public static (int OutputIndex, int FrameRate)? FindDesktopDuplicationTarget(
+        string executable,
+        Size expectedSize,
+        int targetFrameRate)
     {
         const int maximumOutputIndex = 16;
-        for (var outputIndex = 0; outputIndex < maximumOutputIndex; outputIndex++)
-        {
-            using var process = new Process
+        var frameRates = new[]
             {
-                StartInfo = CreateDesktopDuplicationProbe(executable, outputIndex)
-            };
-            try
-            {
-                if (!process.Start())
-                {
-                    continue;
-                }
-
-                var standardOutput = process.StandardOutput.ReadToEndAsync();
-                var standardError = process.StandardError.ReadToEndAsync();
-                if (!process.WaitForExit(3_000))
-                {
-                    process.Kill(entireProcessTree: true);
-                    process.WaitForExit(1_000);
-                    continue;
-                }
-
-                Task.WaitAll(standardOutput, standardError);
-                if (process.ExitCode != 0)
-                {
-                    continue;
-                }
-
-                var streamLine = standardError.Result
-                    .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-                    .FirstOrDefault(line => line.Contains(
-                        "Stream #0:0: Video:",
-                        StringComparison.Ordinal));
-                if (streamLine is null)
-                {
-                    continue;
-                }
-
-                var dimensions = Regex.Match(
-                    streamLine,
-                    @"\b(?<width>\d{2,5})x(?<height>\d{2,5})\b");
-                if (dimensions.Success &&
-                    int.TryParse(dimensions.Groups["width"].Value, out var width) &&
-                    int.TryParse(dimensions.Groups["height"].Value, out var height) &&
-                    new Size(width, height) == expectedSize)
-                {
-                    return outputIndex;
-                }
+                targetFrameRate,
+                Math.Min(targetFrameRate, 75),
+                Math.Min(targetFrameRate, ScreenStreamer.DefaultStreamFps)
             }
-            catch (Exception ex) when (
-                ex is InvalidOperationException or
-                System.ComponentModel.Win32Exception or
-                AggregateException)
+            .Distinct();
+
+        foreach (var frameRate in frameRates)
+        {
+            for (var outputIndex = 0; outputIndex < maximumOutputIndex; outputIndex++)
             {
-                if (!process.HasExited)
+                using var process = new Process
                 {
-                    process.Kill(entireProcessTree: true);
-                    process.WaitForExit(1_000);
+                    StartInfo = CreateDesktopDuplicationProbe(
+                        executable,
+                        outputIndex,
+                        frameRate)
+                };
+                try
+                {
+                    if (!process.Start())
+                    {
+                        continue;
+                    }
+
+                    var standardOutput = process.StandardOutput.ReadToEndAsync();
+                    var standardError = process.StandardError.ReadToEndAsync();
+                    if (!process.WaitForExit(3_000))
+                    {
+                        process.Kill(entireProcessTree: true);
+                        process.WaitForExit(1_000);
+                        continue;
+                    }
+
+                    Task.WaitAll(standardOutput, standardError);
+                    if (process.ExitCode != 0)
+                    {
+                        continue;
+                    }
+
+                    var streamLine = standardError.Result
+                        .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                        .FirstOrDefault(line => line.Contains(
+                            "Stream #0:0: Video:",
+                            StringComparison.Ordinal));
+                    if (streamLine is null)
+                    {
+                        continue;
+                    }
+
+                    var dimensions = Regex.Match(
+                        streamLine,
+                        @"\b(?<width>\d{2,5})x(?<height>\d{2,5})\b");
+                    if (dimensions.Success &&
+                        int.TryParse(dimensions.Groups["width"].Value, out var width) &&
+                        int.TryParse(dimensions.Groups["height"].Value, out var height) &&
+                        new Size(width, height) == expectedSize)
+                    {
+                        return (outputIndex, frameRate);
+                    }
+                }
+                catch (Exception ex) when (
+                    ex is InvalidOperationException or
+                    System.ComponentModel.Win32Exception or
+                    AggregateException)
+                {
+                    if (!process.HasExited)
+                    {
+                        process.Kill(entireProcessTree: true);
+                        process.WaitForExit(1_000);
+                    }
                 }
             }
         }
@@ -270,7 +302,8 @@ internal sealed class FfmpegNvencEncoder : IDisposable
 
     private static ProcessStartInfo CreateDesktopDuplicationProbe(
         string executable,
-        int outputIndex)
+        int outputIndex,
+        int frameRate)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -289,8 +322,8 @@ internal sealed class FfmpegNvencEncoder : IDisposable
         AddArgument(
             startInfo,
             $"ddagrab=output_idx={outputIndex}:" +
-            $"framerate={ScreenStreamer.TargetStreamFps}:" +
-            "draw_mouse=1:output_fmt=bgra");
+            $"framerate={frameRate}:" +
+            "draw_mouse=1:output_fmt=bgra:dup_frames=1");
         AddArgument(startInfo, "-frames:v");
         AddArgument(startInfo, "1");
         AddArgument(startInfo, "-an");
